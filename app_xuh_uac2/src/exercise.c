@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <syscall.h>
 #include "uac2.h"
 
@@ -12,7 +13,35 @@ static uint32_t feedback[XUH_ISO_IN_BUFFER_BYTES / 4];
 typedef struct {
     unsigned count, first, last, gaps, errors;
     int first_error;
+    unsigned target;
 } Statistics;
+
+/* Zero offsets select the normal host scheduler. With a program, each
+ * endpoint can prepare its next service independently of the other two. */
+enum { PLAYBACK = 1, CAPTURE, FEEDBACK };
+static struct {
+    unsigned offset[4], jitter, skip, at, start;
+} plan;
+
+static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, unsigned length)
+{
+    if (!plan.offset[endpoint])
+        return endpoint == PLAYBACK ? XUH_SubmitOut(ep, (uint8_t *)data, length)
+                                    : XUH_SubmitIn(ep, (uint8_t *)data);
+
+    unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
+    unsigned index = s->count * period;
+    if (endpoint == plan.skip && index >= plan.at) index += period;
+    /* The data endpoints start on the next SOF. Only feedback has to wait
+     * for the frame boundary; delaying capture can overflow the DUT FIFO. */
+    if (endpoint == FEEDBACK) index += -plan.start & (FB_PERIOD - 1u);
+    s->target = plan.start + index;
+    /* Alternate early and late, reversing phase each USB frame so the
+     * once-per-frame feedback endpoint also sees both extremes. */
+    unsigned us = plan.offset[endpoint] - plan.jitter;
+    if ((index ^ (index >> 3)) & 1) us += 2 * plan.jitter;
+    return XUH_SubmitIsoAt(ep, (uint8_t *)data, length, s->target, us * 100);
+}
 
 #ifdef UAC2_LOOPBACK
 /* Preserve the channel tag when the 17-bit frame counter wraps. */
@@ -117,7 +146,8 @@ static void record(Statistics *s, XUH_Ep ep, unsigned period, int result)
 {
     unsigned tick = XUH_GetTransferTick(ep);
     if (!s->count) s->first = tick;
-    else if (tick - s->last != period) ++s->gaps;
+    if (plan.offset[PLAYBACK] ? tick != s->target :
+        (s->count && tick - s->last != period)) ++s->gaps;
     s->last = tick;
     ++s->count;
     if (result < 0) {
@@ -134,7 +164,7 @@ static void report(const char *name, const Statistics *s)
 
 static int stream(const Audio *audio, unsigned seconds)
 {
-    const Statistics empty = {0, 0, 0, 0, 0, 0};
+    static const Statistics empty = {0, 0, 0, 0, 0, 0, 0};
     Statistics out = empty, in = empty, fb = empty;
     const unsigned packets = MICROFRAMES * seconds;
     const unsigned rate = audio->rate;
@@ -148,6 +178,8 @@ static int stream(const Audio *audio, unsigned seconds)
     int active_out = 0, active_in = 0, active_fb = 0;
     int status = 0;
     reset_signal(rate);
+    if (plan.offset[PLAYBACK])
+        plan.start = XUH_GetNextTick();
 
     /* Each slot has its own lifetime. On submission failure drain any other
      * packets before switching the interfaces back to zero bandwidth. */
@@ -187,7 +219,7 @@ static int stream(const Audio *audio, unsigned seconds)
                 }
             }
         }
-        if (!status && !active_out && out.count < packets) {
+        if (!status && !active_out && out.count < packets - (plan.skip == PLAYBACK)) {
             /* HS explicit feedback is 16.16 sample frames per microframe. */
             fraction += speed;
             unsigned frames = fraction >> 16;
@@ -195,16 +227,16 @@ static int stream(const Audio *audio, unsigned seconds)
             for (unsigned i = 0; i < frames; ++i)
                 for (unsigned ch = 0; ch < CHANNELS; ++ch)
                     playback[i * CHANNELS + ch] = sample(sent + i, ch);
-            status = XUH_SubmitOut(audio->out, (uint8_t *)playback, frames * FRAME_BYTES);
+            status = submit(&out, PLAYBACK, audio->out, playback, frames * FRAME_BYTES);
             active_out = !status;
             if (active_out) sent += frames;
         }
-        if (!status && !active_in && in.count < packets) {
-            status = XUH_SubmitIn(audio->in, (uint8_t *)capture);
+        if (!status && !active_in && in.count < packets - (plan.skip == CAPTURE)) {
+            status = submit(&in, CAPTURE, audio->in, capture, 0);
             active_in = !status;
         }
-        if (!status && !active_fb && fb.count < packets / FB_PERIOD) {
-            status = XUH_SubmitIn(audio->feedback, (uint8_t *)feedback);
+        if (!status && !active_fb && fb.count < packets / FB_PERIOD - (plan.skip == FEEDBACK)) {
+            status = submit(&fb, FEEDBACK, audio->feedback, feedback, 0);
             active_fb = !status;
         }
     } while (active_in || active_out || active_fb);
@@ -225,7 +257,7 @@ static unsigned argument(const char *arg)
 {
     unsigned value = 0;
     while (*arg) {
-        if (*arg < '0' || *arg > '9' || value > 19200) return 0;
+        if (*arg < '0' || *arg > '9' || value > 480000) return ~0u;
         value = value * 10 + (*arg++ - '0');
     }
     return value;
@@ -238,14 +270,38 @@ void exercise(chanend c_out[2], chanend c_in[3])
     int argc = _get_cmdline(argv, sizeof(argv));
     unsigned seconds = 2, count = 1;
     unsigned rates[MAX_STREAMS] = {48000};
-    if (argc < 0 || argc == 2 || argc > MAX_STREAMS + 2) {
+    int first_rate = 2;
+    if (argc > 2 && !strcmp(argv[2], "timed")) first_rate = 9;
+    if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_STREAMS + first_rate) {
         puts("FAIL: expected seconds and up to 32 sample rates");
         exit(1);
     }
     if (argc >= 3) {
         seconds = argument(argv[1]);
-        count = argc - 2;
-        for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + 2]);
+        count = argc - first_rate;
+        for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + first_rate]);
+    }
+    if (first_rate == 9) {
+        for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep)
+            plan.offset[ep] = argument(argv[ep + 2]);
+        plan.jitter = argument(argv[6]);
+        plan.skip = argument(argv[7]);
+        plan.at = argument(argv[8]);
+        int valid = plan.jitter <= 40 && plan.skip <= FEEDBACK &&
+                    (!plan.skip || (plan.at >= 80 && plan.at < seconds * MICROFRAMES - 80)) &&
+                    (plan.skip != FEEDBACK || plan.at % FB_PERIOD == 0);
+        for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
+            unsigned us = plan.offset[ep];
+            if (us < 8 + plan.jitter || us > 90 - plan.jitter) valid = 0;
+            for (unsigned other = PLAYBACK; other < ep; ++other) {
+                unsigned prev = plan.offset[other];
+                if ((us > prev ? us - prev : prev - us) < 24) valid = 0;
+            }
+        }
+        if (!valid) {
+            puts("FAIL: invalid ISO schedule");
+            exit(1);
+        }
     }
     for (unsigned i = 0; i < count; ++i) {
         unsigned r = rates[i];

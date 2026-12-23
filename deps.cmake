@@ -1,1 +1,1 @@
-set(APP_DEPENDENT_MODULES "https://github.com/xross/lib_xuh(9161645d00f95d81d99a382c57a6b9614d53a152)")
+set(APP_DEPENDENT_MODULES "https://github.com/xross/lib_xuh(c3536386aa3b31638ed61e195bb035b52a0cb084)")

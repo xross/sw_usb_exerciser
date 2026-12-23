@@ -8,10 +8,10 @@ It runs on an XK-EVK-XU316 connected to an XK-AUDIO-316-MC running the
 XMOS USB Audio Reference Design.
 The test PC controls the two debug adapters. It does not carry USB audio.
 
-The application uses the generic scheduler and non-blocking packet API in
-`lib_xuh <https://github.com/xross/lib_xuh>`_. The UAC2 client lives here
-so that the test controls the packet contents and feedback policy. It does
-not yet set token order, inject jitter or deliberately skip transfers.
+The application uses the non-blocking packet API in
+`lib_xuh <https://github.com/xross/lib_xuh>`_. By default, the host schedules
+ready packets. The exerciser can also specify token order and timing,
+apply repeatable jitter and omit a transaction.
 
 Hardware
 ========
@@ -101,6 +101,47 @@ restart tests can detect samples from the previous stream or a missing
 first OUT packet in the return path. A successful USB transfer does not
 guarantee that the device played every sample. These are test failures.
 
+Programmable ISO timing
+=======================
+
+Set ``XUH_AUDIO_SCHEDULE`` to the three token offsets in whole microseconds
+from SOF. The offsets determine the order. For example, this sends IN at
+14 µs, feedback at 42 µs when due, and OUT at 70 µs::
+
+    export XUH_AUDIO_MODE=loopback
+    export XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
+    python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SCHEDULE=OUT:14,FB:42,IN:70 python -m pytest -vs tests/test_uac2.py
+
+The data endpoints start on the next microframe after stream setup.
+Feedback stays on the USB frame boundary. Leave at least 24 µs between
+offsets for a packet and the next slot scan. All offsets, including jitter,
+must be between 8 and 90 µs. The Beagle checks each token against its
+requested offset with a tolerance of 0.5 µs.
+
+``XUH_AUDIO_JITTER_US=4`` moves the entire group 4 µs early or late.
+The sign alternates each microframe and reverses phase every eight
+microframes, so feedback sees both extremes. For example::
+
+    export XUH_AUDIO_JITTER_US=4
+    XUH_AUDIO_RATES=48000,44100,192000 python -m pytest -vs tests/test_uac2.py
+
+``XUH_AUDIO_SKIP`` omits one transaction per stream. Specify the endpoint
+and the zero-based microframe index. For feedback, specify the start of
+an eight-microframe group; the host omits the feedback poll in that group.
+Allow at least 80 microframes before and after the omission::
+
+    XUH_AUDIO_SKIP=IN:4000  python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SKIP=OUT:4000 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SKIP=FB:4000  python -m pytest -vs tests/test_uac2.py
+
+The host sends the next OUT samples at the next service opportunity.
+It keeps the most recent feedback value until the next poll. Each
+endpoint must resume on its original schedule. Only the specified gap
+is allowed. The loopback comparison still requires every returned
+sample in order. A discontinuity fails the test even if USB service
+resumes. Unset all three variables for the normal scheduler.
+
 What the test checks
 ====================
 
@@ -116,7 +157,8 @@ At the end of each stream it drains all slots and sets both interfaces to
 alternate setting 0.
 
 * Both modes require 8000 packets per data endpoint and 1000 feedback
-  packets per second with no transfer errors or service gaps. At a
+  packets per second, less any specified omission. Transfer errors and
+  unexpected service gaps fail the test. At a
   fractional rate, packets must contain one of the two adjacent whole
   frame counts (five or six at 44100 Hz). At an integer rate they can
   differ by one frame from nominal. Each direction's frame total must

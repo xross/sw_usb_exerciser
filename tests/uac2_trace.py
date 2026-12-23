@@ -9,6 +9,49 @@ PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
 FRAME_BYTES = 32
 
 
+class Schedule:
+    """Token offsets in microseconds. The optional omission uses a stream-relative tick."""
+
+    endpoints = {"OUT": PLAYBACK, "IN": CAPTURE, "FB": FEEDBACK}
+
+    def __init__(self, order, jitter, skip, seconds):
+        self.offsets = {}
+        self.jitter = jitter
+        self.skip = None
+        self.at = 0
+        for item in order.split(","):
+            name, us = item.split(":")
+            ep = self.endpoints[name.strip().upper()]
+            assert ep not in self.offsets, f"Duplicate {name}"
+            self.offsets[ep] = int(us)
+        assert self.offsets.keys() == PERIOD.keys(), "Specify OUT, IN and FB"
+        times = sorted(self.offsets.values())
+        assert 0 <= jitter and 8 <= times[0] - jitter and times[-1] + jitter <= 90
+        assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
+        if skip:
+            name, tick = skip.split(":")
+            self.skip = self.endpoints[name.strip().upper()]
+            self.at = int(tick)
+            assert 80 <= self.at < seconds * 8000 - 80, "Allow 10 ms before and after the omission"
+            assert self.at % PERIOD[self.skip] == 0, "Feedback is due every eighth microframe"
+
+    def arguments(self):
+        return ["timed", *(self.offsets[ep] for ep in PERIOD), self.jitter,
+                list(PERIOD).index(self.skip) + 1 if self.skip else 0, self.at]
+
+    def check(self, ep, count, start, tick, offset):
+        index = tick - start
+        due = count * PERIOD[ep]
+        if ep == self.skip and due >= self.at:
+            due += PERIOD[ep]
+        due += -start % PERIOD[ep]
+        assert index == due, f"EP {ep:02x}: expected microframe {due}, got {index}"
+        early = index % 2 == (index // 8) % 2
+        target = self.offsets[ep] + (-self.jitter if early else self.jitter)
+        assert abs(offset - target * 60) <= 30, (
+            f"EP {ep:02x} microframe {index}: expected {target} us, got {offset/60:.3f} us")
+
+
 def packets(path):
     # Keep reset/chirp and shutdown events in the trace. Check the complete
     # packet sequence, including any bus events between packets.
@@ -36,9 +79,11 @@ def packets(path):
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback):
+    def __init__(self, rate, loopback, schedule=None):
         self.rate = rate
         self.loopback = loopback
+        self.schedule = schedule
+        self.start = None
         self.nominal = round(rate * 65536 / 8000)
         self.last = {}
         self.count = Counter()
@@ -52,7 +97,11 @@ class AudioStream:
         self.tokens = []
 
     def record(self, tick, offset, ep, payload):
-        if ep in self.last:
+        if self.schedule:
+            if self.start is None:
+                self.start = tick
+            self.schedule.check(ep, self.count[ep], self.start, tick, offset)
+        elif ep in self.last:
             assert tick - self.last[ep] == PERIOD[ep], (ep, self.last[ep], tick)
         self.last[ep] = tick
         self.count[ep] += 1
@@ -93,7 +142,8 @@ class AudioStream:
 
     def finish(self, seconds):
         for ep, period in PERIOD.items():
-            assert self.count[ep] == seconds * 8000 // period, (ep, self.count[ep])
+            omitted = int(self.schedule is not None and self.schedule.skip == ep)
+            assert self.count[ep] == seconds * 8000 // period - omitted, (ep, self.count[ep])
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
                   f"{min(offsets)/60:.3f}..{max(offsets)/60:.3f} us")
@@ -117,7 +167,7 @@ def ack_gap_ns(data, ticks):
     return (ticks * 8 - 32 - len(bits) - stuffed - 8) / 0.48
 
 
-def check_trace(path, mode, rates, seconds):
+def check_trace(path, mode, rates, seconds, schedule=None):
     # Expected controls for 2AMi8o8xxxxxx: clock 41, capture interface 2,
     # playback interface 1. Check completion of each status stage as well.
     expected = []
@@ -189,7 +239,7 @@ def check_trace(path, mode, rates, seconds):
                 assert expected and control == expected[0], (tick, control, expected[:1])
                 expected.pop(0)
                 if control == (1, 1):
-                    current = AudioStream(rates[completed], mode == "loopback")
+                    current = AudioStream(rates[completed], mode == "loopback", schedule)
                 elif control == (1, 0):
                     current.finish(seconds)
                     completed += 1
