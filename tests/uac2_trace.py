@@ -1,5 +1,5 @@
-"""Check a Beagle USB 480 trace of the 48 kHz reference profile offline."""
-from collections import Counter, defaultdict
+"""Check a Beagle USB 480 trace of the eight-channel reference profile offline."""
+from collections import Counter
 from struct import iter_unpack
 
 SOF, SETUP, IN, OUT = 0xa5, 0x2d, 0x69, 0xe1
@@ -33,20 +33,80 @@ def packets(path):
             yield int(start), bytes.fromhex(raw)
 
 
-def check_pattern(playback, capture):
-    for frame, samples in enumerate(iter_unpack("<8I", playback)):
-        for channel, sample in enumerate(samples, 1):
-            assert sample == (channel << 25 | frame << 8), (frame, channel, sample)
-    silence = 0
-    while silence < len(capture) and not any(capture[silence:silence + FRAME_BYTES]):
-        silence += FRAME_BYTES
-    assert silence <= 480 * FRAME_BYTES and silence < len(capture)
-    returned = capture[silence:]
-    if returned != playback[:len(returned)]:
-        for i in range(0, len(returned), 4):
-            if returned[i:i + 4] != playback[i:i + 4]:
-                raise AssertionError(f"Loopback mismatch: frame {i // FRAME_BYTES}, channel {i // 4 % 8 + 1}")
-    print(f"Beagle: {silence // FRAME_BYTES} silent frames, {len(returned) // 4} matching samples")
+class AudioStream:
+    """Keep only counters and extrema, even for a long trace."""
+
+    def __init__(self, rate, loopback):
+        self.rate = rate
+        self.loopback = loopback
+        self.nominal = round(rate * 65536 / 8000)
+        self.last = {}
+        self.count = Counter()
+        self.offsets = {ep: Counter() for ep in PERIOD}
+        self.sizes = {PLAYBACK: Counter(), CAPTURE: Counter()}
+        self.feedback = Counter()
+        self.frames = Counter()
+        self.silence = 0
+        self.order = Counter()
+        self.tick = None
+        self.tokens = []
+
+    def record(self, tick, offset, ep, payload):
+        if ep in self.last:
+            assert tick - self.last[ep] == PERIOD[ep], (ep, self.last[ep], tick)
+        self.last[ep] = tick
+        self.count[ep] += 1
+        self.offsets[ep][offset] += 1
+        if self.tokens and tick != self.tick:
+            self.order[" ".join(self.tokens)] += 1
+            self.tokens.clear()
+        self.tick = tick
+        self.tokens.append(f"{ep:02x}")
+        if ep == FEEDBACK:
+            assert len(payload) == 4, tick
+            value = int.from_bytes(payload, "little")
+            assert abs(value - self.nominal) <= 65536 // 100, (tick, value)
+            self.feedback[value] += 1
+            return
+
+        size, remainder = divmod(len(payload), FRAME_BYTES)
+        assert not remainder and (self.rate - 1) // 8000 <= size <= self.rate // 8000 + 1, (
+            tick, ep, len(payload))
+        self.sizes[ep][size] += 1
+        if self.loopback:
+            # Check both directions against the same sequence, independent of
+            # packet boundaries. Only the first IN frames can be silent.
+            for index, samples in enumerate(iter_unpack("<8I", payload), self.frames[ep]):
+                frame = index
+                if ep == CAPTURE:
+                    frame -= self.silence
+                    if not frame and not any(samples):
+                        self.silence += 1
+                        continue
+                    assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
+                for channel, sample in enumerate(samples, 1):
+                    expected = channel << 25 | (frame & 0x1ffff) << 8
+                    assert sample == expected, (
+                        f"{self.rate} Hz microframe {tick}, EP {ep:02x} frame {index} "
+                        f"channel {channel}: expected {expected:08x}, got {sample:08x}")
+        self.frames[ep] += size
+
+    def finish(self, seconds):
+        for ep, period in PERIOD.items():
+            assert self.count[ep] == seconds * 8000 // period, (ep, self.count[ep])
+            offsets = self.offsets[ep]
+            print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
+                  f"{min(offsets)/60:.3f}..{max(offsets)/60:.3f} us")
+        self.order[" ".join(self.tokens)] += 1
+        print(f"Beagle: {self.rate} Hz feedback Q16 {min(self.feedback)}..{max(self.feedback)}, "
+              f"token order {dict(self.order)}")
+        for ep, sizes in self.sizes.items():
+            print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
+            assert abs(self.frames[ep] - self.rate * seconds) <= 80 * seconds
+        if self.loopback:
+            assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
+            matched = (self.frames[CAPTURE] - self.silence) * 8
+            print(f"Beagle: {self.silence} silent frames, {matched} matching samples")
 
 
 def ack_gap_ns(data, ticks):
@@ -57,71 +117,93 @@ def ack_gap_ns(data, ticks):
     return (ticks * 8 - 32 - len(bits) - stuffed - 8) / 0.48
 
 
-def check_trace(path, mode):
+def check_trace(path, mode, rates, seconds):
+    # Expected controls for 2AMi8o8xxxxxx: clock 41, capture interface 2,
+    # playback interface 1. Check completion of each status stage as well.
+    expected = []
+    previous = None
+    for rate in rates:
+        if rate != previous:
+            expected.append(("set", rate))
+        expected.extend([("get", rate), (2, 1), (1, 1), (1, 0), (2, 0)])
+        previous = rate
     stream = iter(packets(path))
-    sofs, feedback, ack_gaps = [], [], []
-    frames, offsets, order = defaultdict(list), defaultdict(list), defaultdict(list)
-    audio = {PLAYBACK: bytearray(), CAPTURE: bytearray()}
+
+    def following(start, kind):
+        packet = next(stream, None)
+        assert packet is not None, f"Trace ended before {kind} for token at tick {start}"
+        return packet
+
+    intervals, ack_gaps = Counter(), []
+    tick = -1
+    sof = None
     naks = 0
     address = None
+    current = None
+    control = None
+    completed = 0
     for start, token in stream:
         assert len(token) == 3, f"Unexpected packet at tick {start}: {token[:8].hex()}"
         pid, fields = token[0], int.from_bytes(token[1:], "little")
         if pid == SOF:
-            assert fields & 0x7ff == (len(sofs) // 8) % 2048, f"SOF sequence at tick {start}"
-            sofs.append(start)
+            tick += 1
+            assert fields & 0x7ff == (tick // 8) % 2048, f"SOF sequence at tick {start}"
+            if sof is not None:
+                # 7500 ticks per microframe plus clock offset and quantisation.
+                assert 7490 <= start - sof <= 7510, (tick, start - sof)
+                intervals[start - sof] += 1
+            sof = start
             continue
-        assert pid in (IN, OUT, SETUP) and sofs, f"Invalid token at tick {start}"
+        assert pid in (IN, OUT, SETUP) and sof is not None, f"Invalid token at tick {start}"
         ep = (fields >> 7) & 15
-        data_start, data = next(stream)
+        data_start, data = following(start, "data or response")
         if ep == 0:
             if pid == IN and data == bytes([NAK]):
                 naks += 1
                 continue
             assert data[0] in (DATA0, DATA1) and len(data) >= 3, start
-            handshake_start, handshake = next(stream)
+            handshake_start, handshake = following(start, "handshake")
             if pid == OUT and handshake == bytes([NAK]):
                 naks += 1
-            else:
-                assert handshake == bytes([ACK]), start
-                if pid == IN:
-                    ack_gaps.append(ack_gap_ns(data, handshake_start - data_start))
-                elif pid == SETUP and data[1:3] == b"\x00\x05":  # SET_ADDRESS
+                continue
+            assert handshake == bytes([ACK]), start
+            if pid == IN:
+                ack_gaps.append(ack_gap_ns(data, handshake_start - data_start))
+            if pid == SETUP:
+                assert control is None and len(data) == 11 and data[0] == DATA0, start
+                if data[1:3] == b"\x00\x05":  # SET_ADDRESS
+                    assert address is None, "Unexpected re-enumeration"
                     address = data[3]
+                elif data[1:3] == b"\x01\x0b":  # SET_INTERFACE
+                    control = (data[5], data[3])
+                elif data[1:3] in (b"\x21\x01", b"\xa1\x01"):  # SAM_FREQ CUR
+                    assert data[3:9] == b"\x00\x01\x00\x29\x04\x00", start
+                    control = ("set" if data[1] == 0x21 else "get", None)
+            elif control is not None:
+                request, value = control
+                if value is None:
+                    assert pid == (IN if request == "get" else OUT) and len(data) == 7, start
+                    control = (request, int.from_bytes(data[1:-2], "little"))
+                    continue
+                assert pid == (OUT if request == "get" else IN) and len(data) == 3, start
+                assert expected and control == expected[0], (tick, control, expected[:1])
+                expected.pop(0)
+                if control == (1, 1):
+                    current = AudioStream(rates[completed], mode == "loopback")
+                elif control == (1, 0):
+                    current.finish(seconds)
+                    completed += 1
+                    current = None
+                control = None
             continue
 
         ep |= 0x80 if pid == IN else 0
         assert address and fields & 0x7f == address, f"Wrong device at tick {start}"
         assert ep in PERIOD and pid != SETUP and data[0] == DATA0, start
-        frame = len(sofs) - 1
-        frames[ep].append(frame)
-        offsets[ep].append(start - sofs[-1])
-        order[frame].append(f"{ep:02x}")
-        payload = data[1:-2]  # PID and CRC16 are included in the trace
-        if ep == FEEDBACK:
-            assert len(payload) == 4, frame
-            value = int.from_bytes(payload, "little")
-            assert abs(value - 6 * 65536) <= 65536 // 100, (frame, value)
-            feedback.append(value)
-        else:
-            assert len(payload) in (160, 192, 224), (frame, ep, len(payload))
-            audio[ep].extend(payload)
+        assert current is not None, f"ISO outside active stream at tick {tick}"
+        current.record(tick, start - sof, ep, data[1:-2])
 
-    for ep, period in PERIOD.items():
-        ticks = frames[ep]
-        assert len(ticks) == 16000 // period, (ep, len(ticks))
-        assert all(b - a == period for a, b in zip(ticks, ticks[1:])), f"Service gap on {ep:02x}"
-        print(f"Beagle: {ep:02x} {len(ticks)} packets, offset from SOF "
-              f"{min(offsets[ep])/60:.3f}..{max(offsets[ep])/60:.3f} us")
-    intervals = [b - a for a, b in zip(sofs, sofs[1:])]
-    print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, "
-          f"EP0 NAKs {naks}, feedback Q16 {min(feedback)}..{max(feedback)}")
-    print("Beagle: token order", dict(Counter(" ".join(seq) for seq in order.values())))
+    assert not expected and control is None and completed == len(rates), (completed, expected)
+    print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")
     assert ack_gaps, "Missing control IN transactions"
     print(f"Beagle: estimated EP0 host ACK gap {min(ack_gaps):.1f}..{max(ack_gaps):.1f} ns")
-    # 7500 analyser ticks per microframe. Allow clock offset and quantisation.
-    assert min(intervals) >= 7490 and max(intervals) <= 7510
-    for payload in audio.values():
-        assert abs(len(payload) // FRAME_BYTES - 96000) <= 160
-    if mode == "loopback":
-        check_pattern(audio[PLAYBACK], audio[CAPTURE])
