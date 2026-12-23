@@ -1,8 +1,9 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <syscall.h>
 #include "uac2.h"
 
-enum { PACKETS = 16000, UNITY = 65536 };
+enum { UNITY = 65536, MAX_STREAMS = 32 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
 static uint32_t capture[XUH_ISO_IN_BUFFER_BYTES / 4];
@@ -14,11 +15,10 @@ typedef struct {
 } Statistics;
 
 #ifdef UAC2_LOOPBACK
-/* Keep the pattern in the upper 24 bits. The frame number fits in 17 bits
- * for the entire run. No sample is zero, even on channel zero. */
+/* Preserve the channel tag when the 17-bit frame counter wraps. */
 static uint32_t sample(unsigned frame, unsigned channel)
 {
-    return ((channel + 1) << 25) | (frame << 8);
+    return ((channel + 1) << 25) | ((frame & 0x1ffff) << 8);
 }
 
 static unsigned checked, mismatches, silence;
@@ -50,17 +50,24 @@ static void check_frame(const uint32_t *data)
     ++checked;
 }
 
-static int check_signal(void)
+static void reset_signal(unsigned rate)
+{
+    (void)rate;
+    checked = mismatches = silence = 0;
+}
+
+static int check_signal(unsigned rate)
 {
     printf("Loopback frames %u startup silence %u mismatched samples %u\n",
            checked, silence, mismatches);
     if (mismatches)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
-    return mismatches || silence > RATE / 100 || !checked; /* Allow 10 ms to prime. */
+    return mismatches || silence > rate / 100 || !checked; /* Allow 10 ms to prime. */
 }
 #else
-/* One period of a 1 kHz sine at 48 kHz. The other six channels stay silent. */
+/* Resample the 48-point sine table at 1 kHz. */
+static unsigned tone_rate;
 static uint32_t sample(unsigned frame, unsigned channel)
 {
     static const int16_t sine[48] = {
@@ -69,7 +76,9 @@ static uint32_t sample(unsigned frame, unsigned channel)
             0, -267, -530, -784,-1024,-1247,-1448,-1625,-1774,-1892,-1978,-2030,
         -2048,-2030,-1978,-1892,-1774,-1625,-1448,-1247,-1024, -784, -530, -267
     };
-    return channel < 2 ? (uint32_t)sine[frame % 48] << 16 : 0;
+    if (channel >= 2) return 0;
+    unsigned index = ((frame % (tone_rate / 100)) * 48000 / tone_rate) % 48;
+    return (uint32_t)sine[index] << 16;
 }
 
 static unsigned peak[2], crossings[2], negative[2];
@@ -88,8 +97,16 @@ static void check_frame(const uint32_t *data)
     }
 }
 
-static int check_signal(void)
+static void reset_signal(unsigned rate)
 {
+    tone_rate = rate;
+    for (unsigned ch = 0; ch < 2; ++ch)
+        peak[ch] = crossings[ch] = negative[ch] = 0;
+}
+
+static int check_signal(unsigned rate)
+{
+    (void)rate;
     printf("Capture peaks %u %u, rising crossings %u %u\n",
            peak[0], peak[1], crossings[0], crossings[1]);
     return 0; /* No external signal required for the USB test. */
@@ -115,15 +132,22 @@ static void report(const char *name, const Statistics *s)
            name, s->count, s->first, s->last, s->gaps, s->errors, s->first_error);
 }
 
-static int stream(const Audio *audio)
+static int stream(const Audio *audio, unsigned seconds)
 {
     const Statistics empty = {0, 0, 0, 0, 0, 0};
     Statistics out = empty, in = empty, fb = empty;
-    unsigned speed = NOMINAL * UNITY, fraction = 0;
+    const unsigned packets = MICROFRAMES * seconds;
+    const unsigned rate = audio->rate;
+    const unsigned min_frames = (rate - 1) / MICROFRAMES;
+    const unsigned max_frames = rate / MICROFRAMES + 1;
+    /* Round rate * 65536 / 8000 without overflowing a 32-bit word. */
+    const unsigned nominal = (rate * 1024 + 62) / 125;
+    unsigned speed = nominal, fraction = 0;
     unsigned min_speed = ~0u, max_speed = 0, bad_fb = 0, bad_in = 0;
     unsigned sent = 0, received = 0;
     int active_out = 0, active_in = 0, active_fb = 0;
     int status = 0;
+    reset_signal(rate);
 
     /* Each slot has its own lifetime. On submission failure drain any other
      * packets before switching the interfaces back to zero bandwidth. */
@@ -133,8 +157,8 @@ static int stream(const Audio *audio)
             if (n != XUH_XFER_PENDING) {
                 active_fb = 0;
                 record(&fb, audio->feedback, FB_PERIOD, n);
-                if (n == 4 && feedback[0] >= NOMINAL * UNITY - UNITY / 100 &&
-                    feedback[0] <= NOMINAL * UNITY + UNITY / 100) {
+                if (n == 4 && feedback[0] >= nominal - UNITY / 100 &&
+                    feedback[0] <= nominal + UNITY / 100) {
                     speed = feedback[0];
                     if (speed < min_speed) min_speed = speed;
                     if (speed > max_speed) max_speed = speed;
@@ -153,7 +177,7 @@ static int stream(const Audio *audio)
             if (n != XUH_XFER_PENDING) {
                 active_in = 0;
                 record(&in, audio->in, 1, n);
-                if (n < (NOMINAL - 1) * FRAME_BYTES || n > MAX_FRAMES * FRAME_BYTES ||
+                if (n < (int)(min_frames * FRAME_BYTES) || n > (int)(max_frames * FRAME_BYTES) ||
                     n % FRAME_BYTES) {
                     ++bad_in;
                 } else {
@@ -163,7 +187,7 @@ static int stream(const Audio *audio)
                 }
             }
         }
-        if (!status && !active_out && out.count < PACKETS) {
+        if (!status && !active_out && out.count < packets) {
             /* HS explicit feedback is 16.16 sample frames per microframe. */
             fraction += speed;
             unsigned frames = fraction >> 16;
@@ -175,11 +199,11 @@ static int stream(const Audio *audio)
             active_out = !status;
             if (active_out) sent += frames;
         }
-        if (!status && !active_in && in.count < PACKETS) {
+        if (!status && !active_in && in.count < packets) {
             status = XUH_SubmitIn(audio->in, (uint8_t *)capture);
             active_in = !status;
         }
-        if (!status && !active_fb && fb.count < PACKETS / FB_PERIOD) {
+        if (!status && !active_fb && fb.count < packets / FB_PERIOD) {
             status = XUH_SubmitIn(audio->feedback, (uint8_t *)feedback);
             active_fb = !status;
         }
@@ -191,13 +215,46 @@ static int stream(const Audio *audio)
     printf("Frames OUT %u IN %u, invalid IN %u feedback %u, feedback Q16 %u..%u\n",
            sent, received, bad_in, bad_fb, min_speed, max_speed);
     if (status) return status;
-    return check_signal() || out.gaps || in.gaps || fb.gaps ||
-           out.errors || in.errors || fb.errors || bad_in || bad_fb ||
-           abs((int)received - PACKETS * NOMINAL) > PACKETS / 100;
+    return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
+            out.errors || in.errors || fb.errors || bad_in || bad_fb ||
+           abs((int)received - (int)(seconds * rate)) > (int)(packets / 100) ||
+           abs((int)sent - (int)(seconds * rate)) > (int)(packets / 100);
+}
+
+static unsigned argument(const char *arg)
+{
+    unsigned value = 0;
+    while (*arg) {
+        if (*arg < '0' || *arg > '9' || value > 19200) return 0;
+        value = value * 10 + (*arg++ - '0');
+    }
+    return value;
 }
 
 void exercise(chanend c_out[2], chanend c_in[3])
 {
+    /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile. */
+    static char *argv[256];
+    int argc = _get_cmdline(argv, sizeof(argv));
+    unsigned seconds = 2, count = 1;
+    unsigned rates[MAX_STREAMS] = {48000};
+    if (argc < 0 || argc == 2 || argc > MAX_STREAMS + 2) {
+        puts("FAIL: expected seconds and up to 32 sample rates");
+        exit(1);
+    }
+    if (argc >= 3) {
+        seconds = argument(argv[1]);
+        count = argc - 2;
+        for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + 2]);
+    }
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned r = rates[i];
+        if (!seconds || seconds > 600 ||
+            (r != 44100 && r != 48000 && r != 88200 && r != 96000 && r != 176400 && r != 192000)) {
+            puts("FAIL: unsupported duration or sample rate");
+            exit(1);
+        }
+    }
     XUH_Host host;
     XUH_Device device;
     Audio audio;
@@ -209,21 +266,30 @@ void exercise(chanend c_out[2], chanend c_in[3])
     }
     printf("USB %04x:%04x, speed %u, %u interfaces including alternates\n",
            device.vendorId, device.productId, device.speed, device.interfaceCount);
-    status = audio_start(&audio, &host, &device);
+    status = audio_init(&audio, &host, &device);
     if (status != XUH_OK) {
-        printf("FAIL: UAC2 start %d\n", status);
+        printf("FAIL: UAC2 init %d\n", status);
         exit(1);
     }
-    int result = stream(&audio);
-    status = audio_stop(&audio, &host);
-    if (result || status != XUH_OK) {
-        printf("FAIL: UAC2 stream %d stop %d\n", result, status);
-        exit(1);
+    for (unsigned i = 0; i < count; ++i) {
+        printf("Stream %u: %u Hz for %u s\n", i + 1, rates[i], seconds);
+        status = audio_start(&audio, &host, rates[i]);
+        if (status != XUH_OK) {
+            printf("FAIL: UAC2 start %d\n", status);
+            exit(1);
+        }
+        int result = stream(&audio, seconds);
+        status = audio_stop(&audio, &host);
+        if (result || status != XUH_OK) {
+            printf("FAIL: UAC2 stream %d stop %d\n", result, status);
+            exit(1);
+        }
     }
 #ifdef UAC2_LOOPBACK
-    puts("PASS: UAC2 loopback 48000 Hz");
+    const char *mode = "loopback";
 #else
-    puts("PASS: UAC2 duplex 48000 Hz");
+    const char *mode = "duplex";
 #endif
+    printf("PASS: UAC2 %s %u Hz, %u streams, %u s each\n", mode, rates[0], count, seconds);
     exit(0);
 }

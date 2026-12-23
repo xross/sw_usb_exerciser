@@ -70,7 +70,7 @@ static XUH_Status set_alt(XUH_Host *host, unsigned interface, unsigned alt)
     return XUH_Host_ControlNoData(host, 0x01, SET_INTERFACE, alt, interface);
 }
 
-XUH_Status audio_start(Audio *audio, XUH_Host *host, const XUH_Device *device)
+XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
 {
     int ac = XUH_Device_FindInterface(device, AUDIO, CONTROL, UAC2);
     if (ac < 0 || device->speed != XUH_SPEED_HIGH) return XUH_ERR_UNSUPPORTED;
@@ -88,8 +88,7 @@ XUH_Status audio_start(Audio *audio, XUH_Host *host, const XUH_Device *device)
                 fb = ep;
                 fbInterface = itf->number;
             } else if (ep->attributes == ISO_ASYNC) {
-                if (ep->interval != 1 || ep->maxPacketSize < MAX_FRAMES * FRAME_BYTES)
-                    return XUH_ERR_UNSUPPORTED;
+                if (ep->interval != 1) return XUH_ERR_UNSUPPORTED;
                 if (ep->address & XUH_DIR_IN) {
                     if (in) return XUH_ERR_UNSUPPORTED;
                     in = ep;
@@ -106,28 +105,38 @@ XUH_Status audio_start(Audio *audio, XUH_Host *host, const XUH_Device *device)
         audio->capture == audio->playback || in->address == fb->address)
         return XUH_ERR_UNSUPPORTED;
 
-    unsigned clockIndex;
-    XUH_Status status = check_format(host, audio, device->interfaces[ac].number, &clockIndex);
+    audio->rate = 0;
+    audio->capacity = in->maxPacketSize < out->maxPacketSize ? in->maxPacketSize : out->maxPacketSize;
+    XUH_Status status = check_format(host, audio, device->interfaces[ac].number, &audio->clockIndex);
     if (status != XUH_OK) return status;
     status = bind_iso(host, out, &audio->out);
     if (status != XUH_OK) return status;
     status = bind_iso(host, in, &audio->in);
     if (status != XUH_OK) return status;
-    status = bind_iso(host, fb, &audio->feedback);
-    if (status != XUH_OK) return status;
+    printf("UAC2: clock %u, OUT %02x IN %02x feedback %02x\n",
+           audio->clockIndex >> 8, out->address, in->address, fb->address);
+    return bind_iso(host, fb, &audio->feedback);
+}
 
+XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate)
+{
+    if (audio->capacity < (rate / MICROFRAMES + 1) * FRAME_BYTES)
+        return XUH_ERR_UNSUPPORTED;
     /* XCORE and UAC2 both use little-endian sample rates. */
-    uint32_t rate = RATE;
+    uint32_t readback;
     unsigned received;
-    status = XUH_Host_ControlOut(host, 0x21, CUR, SAM_FREQ, clockIndex,
-                                 (const uint8_t *)&rate, sizeof(rate));
+    XUH_Status status;
+    /* A same-rate restart must not reinitialise the clock. */
+    if (rate != audio->rate) {
+        status = XUH_Host_ControlOut(host, 0x21, CUR, SAM_FREQ, audio->clockIndex,
+                                     (const uint8_t *)&rate, sizeof(rate));
+        if (status != XUH_OK) return status;
+    }
+    status = XUH_Host_ControlIn(host, 0xa1, CUR, SAM_FREQ, audio->clockIndex,
+                                (uint8_t *)&readback, sizeof(readback), &received);
     if (status != XUH_OK) return status;
-    status = XUH_Host_ControlIn(host, 0xa1, CUR, SAM_FREQ, clockIndex,
-                                (uint8_t *)&rate, sizeof(rate), &received);
-    if (status != XUH_OK) return status;
-    if (received != sizeof(rate) || rate != RATE) return XUH_ERR_PROTOCOL;
-    printf("UAC2: clock %u, %u Hz, OUT %02x IN %02x feedback %02x\n",
-           clockIndex >> 8, (unsigned)rate, out->address, in->address, fb->address);
+    if (received != sizeof(readback) || readback != rate) return XUH_ERR_PROTOCOL;
+    audio->rate = rate;
     status = set_alt(host, audio->capture, 1);
     if (status != XUH_OK) return status;
     status = set_alt(host, audio->playback, 1);
