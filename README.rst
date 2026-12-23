@@ -94,3 +94,34 @@ setting 0.
 * Duplex mode sends a 1 kHz sine on channels 1 and 2 and silence on the
   other channels. Capture peaks and rising crossings are diagnostics.
   A pass does not establish analogue quality or channel mapping.
+
+Optional Beagle USB 480 capture
+===============================
+
+Connect the XK-EVK-XU316 to the Beagle target host port and the
+XK-AUDIO-316-MC to its target device port. Connect the analysis port
+to the test PC. Extract the `Beagle Software API
+<https://www.totalphase.com/products/beagle-software-api/>`_ for the PC
+architecture outside the repository. With the same images, environment
+and board reservations as above, use the serial number from ``detect.py``::
+
+    export PYTHONPATH="$HOME/.local/opt/beagle-api-macos-arm64-v6.00/python${PYTHONPATH:+:$PYTHONPATH}"
+    python "$HOME/.local/opt/beagle-api-macos-arm64-v6.00/python/detect.py"
+    BEAGLE_SERIAL=1234-567890 XUH_AUDIO_MODE=loopback python -m pytest -vs tests/test_uac2.py
+
+Omit ``BEAGLE_SERIAL`` to run without the analyser. The test prints the
+path to ``beagle.tsv`` in the pytest temporary directory. Each row contains
+the start and duration in 60 MHz ticks, read status, event flags and the
+packet bytes in hex. The capture includes the two resets before enumeration.
+
+The independent check expects the ``2AMi8o8xxxxxx`` endpoint map. It checks
+high-speed negotiation, SOF numbers and spacing (7500 ± 10 analyser ticks),
+packet status, DATA0, service intervals, payload sizes and feedback values.
+It reports control NAKs, endpoint order and offsets from SOF. In loopback
+mode it checks the transmitted pattern and compares the returned bytes
+with the transmitted bytes after startup silence.
+
+The control IN to ACK gap is an estimate. The check subtracts the data
+packet wire time, including SYNC, bit stuffing and EOP, from the difference
+between packet start times. The analyser resolution is 16.67 ns. This
+diagnostic is not an electrical compliance test.
