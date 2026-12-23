@@ -1,9 +1,38 @@
 """Capture USB 2.0 traffic while a bounded host test runs."""
-from concurrent.futures import ThreadPoolExecutor
-from time import monotonic
+from multiprocessing import get_context
 
 
 def capture(serial, path, run_host):
+    # A native read can block after the target disconnects, even with
+    # bg_timeout set. Keep the reader separate from Pyxrun and its cleanup.
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    reader = ctx.Process(target=_record, args=(serial, path, child))
+    reader.start()
+    child.close()
+    try:
+        if not parent.poll(10):
+            raise TimeoutError("Beagle did not start")
+        try:
+            parent.recv()
+        except EOFError as exc:
+            raise RuntimeError("Beagle setup failed") from exc
+        passed = run_host()
+        parent.send("stop")
+        reader.join(3)
+        if reader.is_alive():
+            raise TimeoutError(f"Beagle did not stop; partial trace: {path}")
+        if reader.exitcode:
+            raise RuntimeError(f"Beagle capture failed; partial trace: {path}")
+        return passed
+    finally:
+        parent.close()
+        if reader.is_alive():
+            reader.kill()
+        reader.join()
+
+
+def _record(serial, path, control):
     import beagle_py as bg
 
     def checked(fn, *args):
@@ -29,22 +58,18 @@ def capture(serial, path, run_host):
         checked(bg.bg_usb_configure, handle, bg.BG_USB_CAPTURE_USB2, bg.BG_USB_TRIGGER_MODE_IMMEDIATE)
         checked(bg.bg_usb2_hw_filter_config, handle, bg.BG_USB2_HW_FILTER_SELF)
         buffer = bg.array_u08(1100)
-        with path.open("w") as trace, ThreadPoolExecutor(max_workers=1) as pool:
+        with path.open("w") as trace:
             checked(bg.bg_enable, handle, bg.BG_PROTOCOL_USB)
             try:
-                job = pool.submit(run_host)
-                # Drain queued packets after the host exits. The USB 480 uses
-                # bg_disable, not the triggered analyser's bg_capture_stop.
-                deadline = None
-                while deadline is None or monotonic() < deadline:
+                control.send("ready")
+                while True:
                     n, status, events, start, duration, _, data = bg.bg_usb2_read(handle, buffer)
                     if n < 0:
                         raise RuntimeError(bg.bg_status_string(n))
                     if n or events or status != bg.BG_READ_TIMEOUT:
                         trace.write(f"{start}\t{duration}\t{status}\t{events}\t{data[:n].tobytes().hex()}\n")
-                    if deadline is None and job.done():
-                        deadline = monotonic() + 0.1
-                return job.result()
+                    if not n and control.poll():
+                        break
             finally:
                 checked(bg.bg_disable, handle)
     finally:
