@@ -14,10 +14,22 @@ class Schedule:
 
     endpoints = {"OUT": PLAYBACK, "IN": CAPTURE, "FB": FEEDBACK}
 
-    def __init__(self, order, jitter, skip, seconds):
+    profiles = ("fixed", "extreme", "move-in", "move-out", "move-fb", "random", "sweep")
+
+    def __init__(self, order, jitter, skip, seconds, seed=1, recovery=False, prime=0):
+        assert prime in (0, 80)
+        self.prime = prime
+        self.profile = order.lower() if order.lower() in self.profiles[1:] else "fixed"
+        self.seed = seed
+        assert 0 <= seed <= 1000000
+        if self.profile != "fixed":
+            assert not jitter, "Use jitter with explicit offsets only"
+            order = "IN:8,FB:49,OUT:90"
         self.offsets = {}
         self.jitter = jitter
         self.skip = None
+        self.count = 0
+        self.recovery = recovery
         self.at = 0
         for item in order.split(","):
             name, us = item.split(":")
@@ -26,28 +38,67 @@ class Schedule:
             self.offsets[ep] = int(us)
         assert self.offsets.keys() == PERIOD.keys(), "Specify OUT, IN and FB"
         times = sorted(self.offsets.values())
-        assert 0 <= jitter and 8 <= times[0] - jitter and times[-1] + jitter <= 90
+        assert 0 <= jitter and 8 <= times[0] - jitter
+        assert all(t + jitter <= (112 if ep == FEEDBACK else 96) for ep, t in self.offsets.items())
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
         if skip:
-            name, tick = skip.split(":")
+            name, tick, *length = skip.split(":")
+            assert len(length) <= 1
+            self.count = int(length[0]) if length else 1
+            assert 1 <= self.count <= 128
             self.skip = self.endpoints[name.strip().upper()]
             self.at = int(tick)
-            assert 80 <= self.at < seconds * 8000 - 80, "Allow 10 ms before and after the omission"
+            assert self.at >= 80 or (self.at == 0 and self.skip == CAPTURE)
+            assert self.at + self.count * PERIOD[self.skip] <= seconds * 8000 - 80
             assert self.at % PERIOD[self.skip] == 0, "Feedback is due every eighth microframe"
+        assert not recovery or self.skip in (CAPTURE, PLAYBACK)
+
+    def omitted(self, ep):
+        return self.count if self.skip == ep else 0
 
     def arguments(self):
         return ["timed", *(self.offsets[ep] for ep in PERIOD), self.jitter,
-                list(PERIOD).index(self.skip) + 1 if self.skip else 0, self.at]
+                list(PERIOD).index(self.skip) + 1 if self.skip else 0, self.at,
+                self.profiles.index(self.profile), self.seed, self.count, int(self.recovery), self.prime]
+
+    def position(self, ep, index):
+        if index < self.prime:
+            return {CAPTURE: 8, PLAYBACK: 49, FEEDBACK: 90}[ep]
+        index -= self.prime
+        early, late = (90, 8) if index % 2 else (8, 90)
+        if self.profile == "extreme":
+            return {CAPTURE: early, PLAYBACK: late, FEEDBACK: 49}[ep]
+        if self.profile in ("move-in", "move-out"):
+            moving = CAPTURE if self.profile == "move-in" else PLAYBACK
+            return {moving: early, FEEDBACK: late}.get(ep, 49)
+        if self.profile == "move-fb":
+            return {CAPTURE: 35, PLAYBACK: 75, FEEDBACK: (8, 112)[index // 8 % 2]}[ep]
+        if self.profile == "random":
+            x = (index + self.seed) * 0x9e3779b9 & 0xffffffff
+            x = (x ^ (x >> 16)) * 0x85ebca6b & 0xffffffff
+            x ^= x >> 13
+            order = [FEEDBACK, PLAYBACK, CAPTURE]
+            rotation = (x >> 1) % 3
+            if x & 1:
+                rotation = -rotation
+            order = order[rotation:] + order[:rotation]
+            if x & 1:
+                order.reverse()
+            slot = order.index(ep)
+            return 8 + 36 * slot + ((x >> (slot * 8)) & 255) % 13
+        if self.profile == "sweep":
+            return 8 + (index + {FEEDBACK: 0, PLAYBACK: 29, CAPTURE: 58}[ep]) % 87
+        early = index % 2 == (index // 8) % 2
+        return self.offsets[ep] + (-self.jitter if early else self.jitter)
 
     def check(self, ep, count, start, tick, offset):
         index = tick - start
         due = count * PERIOD[ep]
         if ep == self.skip and due >= self.at:
-            due += PERIOD[ep]
+            due += self.count * PERIOD[ep]
         due += -start % PERIOD[ep]
         assert index == due, f"EP {ep:02x}: expected microframe {due}, got {index}"
-        early = index % 2 == (index // 8) % 2
-        target = self.offsets[ep] + (-self.jitter if early else self.jitter)
+        target = self.position(ep, index)
         assert abs(offset - target * 60) <= 30, (
             f"EP {ep:02x} microframe {index}: expected {target} us, got {offset/60:.3f} us")
 
@@ -92,6 +143,7 @@ class AudioStream:
         self.feedback = Counter()
         self.frames = Counter()
         self.silence = 0
+        self.lost = self.muted = self.recovered = 0
         self.order = Counter()
         self.tick = None
         self.tokens = []
@@ -128,10 +180,25 @@ class AudioStream:
             for index, samples in enumerate(iter_unpack("<8I", payload), self.frames[ep]):
                 frame = index
                 if ep == CAPTURE:
-                    frame -= self.silence
+                    frame -= self.silence + self.muted
                     if not frame and not any(samples):
                         self.silence += 1
                         continue
+                    frame += self.lost
+                    plan = self.schedule
+                    if plan and plan.recovery and plan.at <= tick - self.start < plan.at + plan.count + 40:
+                        if plan.skip == PLAYBACK and not any(samples):
+                            self.muted += 1
+                            self.recovered = tick - self.start + 1
+                            continue
+                        if plan.skip == CAPTURE:
+                            gap = ((samples[0] >> 8) - frame) % 131072
+                            if gap:
+                                self.lost += gap
+                                assert self.lost <= (plan.count + 32) * (self.rate // 8000 + 1), (
+                                    f"Repeated frame or excessive loss at {tick}: {gap}")
+                                frame += gap
+                                self.recovered = tick - self.start
                     assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
                 for channel, sample in enumerate(samples, 1):
                     expected = channel << 25 | (frame & 0x1ffff) << 8
@@ -142,7 +209,7 @@ class AudioStream:
 
     def finish(self, seconds):
         for ep, period in PERIOD.items():
-            omitted = int(self.schedule is not None and self.schedule.skip == ep)
+            omitted = self.schedule.omitted(ep) if self.schedule else 0
             assert self.count[ep] == seconds * 8000 // period - omitted, (ep, self.count[ep])
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
@@ -152,10 +219,13 @@ class AudioStream:
               f"token order {dict(self.order)}")
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
-            assert abs(self.frames[ep] - self.rate * seconds) <= 80 * seconds
+            missing = self.schedule.omitted(ep) if self.schedule else 0
+            assert abs(self.frames[ep] - self.rate * (seconds - missing / 8000)) <= 80 * seconds
         if self.loopback:
             assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
-            matched = (self.frames[CAPTURE] - self.silence) * 8
+            matched = (self.frames[CAPTURE] - self.silence - self.muted) * 8
+            if self.schedule and self.schedule.recovery:
+                print(f"Beagle recovery: lost {self.lost}, muted {self.muted}, end tick {self.recovered}")
             print(f"Beagle: {self.silence} silent frames, {matched} matching samples")
 
 
@@ -251,7 +321,10 @@ def check_trace(path, mode, rates, seconds, schedule=None):
         assert address and fields & 0x7f == address, f"Wrong device at tick {start}"
         assert ep in PERIOD and pid != SETUP and data[0] == DATA0, start
         assert current is not None, f"ISO outside active stream at tick {tick}"
-        current.record(tick, start - sof, ep, data[1:-2])
+        try:
+            current.record(tick, start - sof, ep, data[1:-2])
+        except AssertionError as exc:
+            raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
 
     assert not expected and control is None and completed == len(rates), (completed, expected)
     print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")

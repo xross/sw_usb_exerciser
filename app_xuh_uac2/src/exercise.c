@@ -7,7 +7,7 @@
 enum { UNITY = 65536, MAX_STREAMS = 32 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
-static uint32_t capture[XUH_ISO_IN_BUFFER_BYTES / 4];
+static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
 static uint32_t feedback[XUH_ISO_IN_BUFFER_BYTES / 4];
 
 typedef struct {
@@ -19,9 +19,49 @@ typedef struct {
 /* Zero offsets select the normal host scheduler. With a program, each
  * endpoint can prepare its next service independently of the other two. */
 enum { PLAYBACK = 1, CAPTURE, FEEDBACK };
+enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
 static struct {
-    unsigned offset[4], jitter, skip, at, start;
+    unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime;
 } plan;
+
+static unsigned omitted(unsigned ep)
+{
+    return ep == plan.skip ? plan.count : 0;
+}
+
+/* Derive each position from the service index. Completion order and missed
+ * polls must not change the sequence for any of the other slots. */
+static unsigned position(unsigned ep, unsigned index)
+{
+    if (index < plan.prime) return ep == CAPTURE ? 8 : ep == PLAYBACK ? 49 : 90;
+    index -= plan.prime;
+    unsigned early = index & 1 ? 90 : 8;
+    switch (plan.profile) {
+    case EXTREME:
+        return ep == FEEDBACK ? 49 : ep == CAPTURE ? early : 98 - early;
+    case MOVE_IN:
+    case MOVE_OUT:
+        if (ep == (plan.profile == MOVE_IN ? PLAYBACK : CAPTURE)) return 49;
+        return ep == FEEDBACK ? 98 - early : early;
+    case MOVE_FB:
+        return ep == FEEDBACK ? ((index & 8) ? 112 : 8) : ep == PLAYBACK ? 75 : 35;
+    case RANDOM: {
+        unsigned x = (index + plan.seed) * 0x9e3779b9u;
+        x ^= x >> 16;
+        x *= 0x85ebca6bu;
+        x ^= x >> 13;
+        unsigned slot = (ep + (x & 1 ? 1 : 2) * ((x >> 1) % 3)) % 3;
+        if (x & 1) slot = 2 - slot;
+        return 8 + 36 * slot + ((x >> (slot * 8)) & 255) % 13;
+    }
+    case SWEEP: {
+        unsigned slot = (index + ep * 29) % 87;
+        return 8 + slot;
+    }
+    default:
+        return plan.offset[ep] + (((index ^ (index >> 3)) & 1) ? plan.jitter : -plan.jitter);
+    }
+}
 
 static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, unsigned length)
 {
@@ -31,15 +71,12 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
 
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
     unsigned index = s->count * period;
-    if (endpoint == plan.skip && index >= plan.at) index += period;
+    if (index >= plan.at) index += period * omitted(endpoint);
     /* The data endpoints start on the next SOF. Only feedback has to wait
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
     if (endpoint == FEEDBACK) index += -plan.start & (FB_PERIOD - 1u);
     s->target = plan.start + index;
-    /* Alternate early and late, reversing phase each USB frame so the
-     * once-per-frame feedback endpoint also sees both extremes. */
-    unsigned us = plan.offset[endpoint] - plan.jitter;
-    if ((index ^ (index >> 3)) & 1) us += 2 * plan.jitter;
+    unsigned us = position(endpoint, index);
     return XUH_SubmitIsoAt(ep, (uint8_t *)data, length, s->target, us * 100);
 }
 
@@ -51,6 +88,7 @@ static uint32_t sample(unsigned frame, unsigned channel)
 }
 
 static unsigned checked, mismatches, silence;
+static unsigned lost, muted, recovery_tick;
 static unsigned first_frame, first_channel;
 static uint32_t first_expected, first_received;
 
@@ -58,7 +96,7 @@ static void compare(unsigned ch, uint32_t expected, uint32_t received)
 {
     if (expected == received) return;
     if (!mismatches) {
-        first_frame = silence + checked;
+        first_frame = silence + checked + muted;
         first_channel = ch;
         first_expected = expected;
         first_received = received;
@@ -66,7 +104,7 @@ static void compare(unsigned ch, uint32_t expected, uint32_t received)
     ++mismatches;
 }
 
-static void check_frame(const uint32_t *data)
+static void check_frame(const uint32_t *data, unsigned tick)
 {
     /* Allow silence while the playback FIFO and I2S path fill. */
     if (!checked && !data[0]) {
@@ -74,8 +112,25 @@ static void check_frame(const uint32_t *data)
         ++silence;
         return;
     }
+    /* Only the named fault may break continuity, and only for 5 ms after
+     * polling resumes. All eight channel tags and frame numbers must agree. */
+    if (plan.recover && tick >= plan.at && tick < plan.at + plan.count + 40) {
+        if (plan.skip == PLAYBACK && !data[0]) {
+            for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
+            ++muted;
+            recovery_tick = tick + 1;
+            return;
+        }
+        if (plan.skip == CAPTURE && data[0]) {
+            unsigned gap = ((data[0] >> 8) - checked - lost) & 0x1ffff;
+            if (gap && gap + lost <= (plan.count + 32) * MAX_FRAMES) {
+                lost += gap;
+                recovery_tick = tick;
+            }
+        }
+    }
     for (unsigned ch = 0; ch < CHANNELS; ++ch)
-        compare(ch, sample(checked, ch), data[ch]);
+        compare(ch, sample(checked + lost, ch), data[ch]);
     ++checked;
 }
 
@@ -83,12 +138,16 @@ static void reset_signal(unsigned rate)
 {
     (void)rate;
     checked = mismatches = silence = 0;
+    lost = muted = recovery_tick = 0;
 }
 
 static int check_signal(unsigned rate)
 {
     printf("Loopback frames %u startup silence %u mismatched samples %u\n",
            checked, silence, mismatches);
+    if (plan.recover)
+        printf("Recovery: %u lost frames, %u silent frames, last disturbance ends at tick %u\n",
+               lost, muted, recovery_tick);
     if (mismatches)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
@@ -112,8 +171,9 @@ static uint32_t sample(unsigned frame, unsigned channel)
 
 static unsigned peak[2], crossings[2], negative[2];
 
-static void check_frame(const uint32_t *data)
+static void check_frame(const uint32_t *data, unsigned tick)
 {
+    (void)tick;
     for (unsigned ch = 0; ch < 2; ++ch) {
         int value = (int32_t)data[ch] >> 16;
         unsigned magnitude = (unsigned)abs(value);
@@ -167,6 +227,8 @@ static int stream(const Audio *audio, unsigned seconds)
     static const Statistics empty = {0, 0, 0, 0, 0, 0, 0};
     Statistics out = empty, in = empty, fb = empty;
     const unsigned packets = MICROFRAMES * seconds;
+    const unsigned in_packets = packets - omitted(CAPTURE);
+    const unsigned out_packets = packets - omitted(PLAYBACK);
     const unsigned rate = audio->rate;
     const unsigned min_frames = (rate - 1) / MICROFRAMES;
     const unsigned max_frames = rate / MICROFRAMES + 1;
@@ -208,18 +270,25 @@ static int stream(const Audio *audio, unsigned seconds)
             int n = XUH_PollTransfer(audio->in);
             if (n != XUH_XFER_PENDING) {
                 active_in = 0;
+                const uint32_t *completed = capture[in.count & 1];
                 record(&in, audio->in, 1, n);
+                /* Arm the other buffer before comparing up to 200 samples.
+                 * A late IN can be followed immediately by an early IN. */
+                if (!status && in.count < in_packets) {
+                    status = submit(&in, CAPTURE, audio->in, capture[in.count & 1], 0);
+                    active_in = !status;
+                }
                 if (n < (int)(min_frames * FRAME_BYTES) || n > (int)(max_frames * FRAME_BYTES) ||
                     n % FRAME_BYTES) {
                     ++bad_in;
                 } else {
                     received += (unsigned)n / FRAME_BYTES;
                     for (unsigned i = 0; i < (unsigned)n / 4; i += CHANNELS)
-                        check_frame(capture + i);
+                        check_frame(completed + i, in.last - plan.start);
                 }
             }
         }
-        if (!status && !active_out && out.count < packets - (plan.skip == PLAYBACK)) {
+        if (!status && !active_out && out.count < out_packets) {
             /* HS explicit feedback is 16.16 sample frames per microframe. */
             fraction += speed;
             unsigned frames = fraction >> 16;
@@ -231,11 +300,11 @@ static int stream(const Audio *audio, unsigned seconds)
             active_out = !status;
             if (active_out) sent += frames;
         }
-        if (!status && !active_in && in.count < packets - (plan.skip == CAPTURE)) {
-            status = submit(&in, CAPTURE, audio->in, capture, 0);
+        if (!status && !active_in && !in.count) {
+            status = submit(&in, CAPTURE, audio->in, capture[0], 0);
             active_in = !status;
         }
-        if (!status && !active_fb && fb.count < packets / FB_PERIOD - (plan.skip == FEEDBACK)) {
+        if (!status && !active_fb && fb.count < packets / FB_PERIOD - omitted(FEEDBACK)) {
             status = submit(&fb, FEEDBACK, audio->feedback, feedback, 0);
             active_fb = !status;
         }
@@ -249,8 +318,8 @@ static int stream(const Audio *audio, unsigned seconds)
     if (status) return status;
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
-           abs((int)received - (int)(seconds * rate)) > (int)(packets / 100) ||
-           abs((int)sent - (int)(seconds * rate)) > (int)(packets / 100);
+           abs((int)received - (int)(seconds * rate - omitted(CAPTURE) * rate / MICROFRAMES)) > (int)(packets / 100) ||
+           abs((int)sent - (int)(seconds * rate - omitted(PLAYBACK) * rate / MICROFRAMES)) > (int)(packets / 100);
 }
 
 static unsigned argument(const char *arg)
@@ -271,7 +340,7 @@ void exercise(chanend c_out[2], chanend c_in[3])
     unsigned seconds = 2, count = 1;
     unsigned rates[MAX_STREAMS] = {48000};
     int first_rate = 2;
-    if (argc > 2 && !strcmp(argv[2], "timed")) first_rate = 9;
+    if (argc > 2 && !strcmp(argv[2], "timed")) first_rate = 14;
     if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_STREAMS + first_rate) {
         puts("FAIL: expected seconds and up to 32 sample rates");
         exit(1);
@@ -281,18 +350,29 @@ void exercise(chanend c_out[2], chanend c_in[3])
         count = argc - first_rate;
         for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + first_rate]);
     }
-    if (first_rate == 9) {
+    if (first_rate == 14) {
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep)
             plan.offset[ep] = argument(argv[ep + 2]);
         plan.jitter = argument(argv[6]);
         plan.skip = argument(argv[7]);
         plan.at = argument(argv[8]);
-        int valid = plan.jitter <= 40 && plan.skip <= FEEDBACK &&
-                    (!plan.skip || (plan.at >= 80 && plan.at < seconds * MICROFRAMES - 80)) &&
+        plan.profile = argument(argv[9]);
+        plan.seed = argument(argv[10]);
+        plan.count = argument(argv[11]);
+        plan.recover = argument(argv[12]);
+        plan.prime = argument(argv[13]);
+        int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
+                    (plan.prime == 0 || plan.prime == 80) &&
+                    (!plan.profile || !plan.jitter) && plan.jitter <= 40 && plan.skip <= FEEDBACK &&
+                    plan.count <= 128 && !!plan.count == !!plan.skip && plan.recover <= 1 &&
+                    (!plan.recover || plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
+                    (plan.at >= 80 || (!plan.at && (!plan.skip || plan.skip == CAPTURE))) &&
+                    plan.at <= 4800000 && plan.at + plan.count * (plan.skip == FEEDBACK ? FB_PERIOD : 1)
+                        <= seconds * MICROFRAMES - 80 &&
                     (plan.skip != FEEDBACK || plan.at % FB_PERIOD == 0);
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
             unsigned us = plan.offset[ep];
-            if (us < 8 + plan.jitter || us > 90 - plan.jitter) valid = 0;
+            if (us < 8 + plan.jitter || us > (ep == FEEDBACK ? 112u : 96u) - plan.jitter) valid = 0;
             for (unsigned other = PLAYBACK; other < ep; ++other) {
                 unsigned prev = plan.offset[other];
                 if ((us > prev ? us - prev : prev - us) < 24) valid = 0;

@@ -5,6 +5,7 @@ from pathlib import Path
 import Pyxrun
 
 from uac2_trace import Schedule, check_trace
+from report import configuration, publish
 
 
 def test_uac2(tmp_path):
@@ -19,7 +20,12 @@ def test_uac2(tmp_path):
     jitter = int(os.getenv("XUH_AUDIO_JITTER_US", "0"))
     skip = os.getenv("XUH_AUDIO_SKIP")
     assert order or not (jitter or skip), "Set XUH_AUDIO_SCHEDULE for jitter or missed transactions"
-    schedule = Schedule(order, jitter, skip, seconds) if order else None
+    seed = int(os.getenv("XUH_AUDIO_SEED", "1"))
+    recovery = int(os.getenv("XUH_AUDIO_RECOVERY", "0"))
+    assert recovery in (0, 1) and (not recovery or (skip and mode == "loopback" and "BEAGLE_SERIAL" in os.environ))
+    prime = int(os.getenv("XUH_AUDIO_PRIME", "0"))
+    assert order or not prime
+    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime) if order else None
     args = schedule.arguments() if schedule else []
     timeout = 15 + len(rates) * (seconds + 1)
     assert host and device and host != device
@@ -35,18 +41,24 @@ def test_uac2(tmp_path):
                           log_path=tmp_path / "host.log",
                           until=marker)
 
-    # Run the device from RAM. Keep both reservations until the host has
-    # checked all three streams and disabled both alternate settings.
-    with Pyxrun.Session(device_xe, device, timeout=timeout):
-        if "BEAGLE_SERIAL" not in os.environ:
-            assert run_host()
-            return
-        from beagle_capture import capture
+    root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
+    config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe))
+    error = None
+    try:
+        with Pyxrun.Session(device_xe, device, timeout=timeout):
+            if "BEAGLE_SERIAL" not in os.environ:
+                assert run_host(), "Host did not report PASS"
+                return
+            from beagle_capture import capture
 
-        trace = tmp_path / "beagle.tsv"
-        print(f"Beagle trace: {trace}")
-        serial = int(os.environ["BEAGLE_SERIAL"].replace("-", ""))
-        passed = capture(serial, trace, run_host)
-    # Even on a device failure, locate the first bad transaction on the bus.
-    check_trace(trace, mode, rates, seconds, schedule)
-    assert passed
+            trace = tmp_path / "beagle.tsv"
+            print(f"Beagle trace: {trace}")
+            serial = int(os.environ["BEAGLE_SERIAL"].replace("-", ""))
+            passed = capture(serial, trace, run_host)
+        check_trace(trace, mode, rates, seconds, schedule)
+        assert passed, "Host did not report PASS"
+    except BaseException as exc:
+        error = str(exc) or type(exc).__name__
+        raise
+    finally:
+        publish(tmp_path, root, config, schedule, error)

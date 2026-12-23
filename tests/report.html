@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>@RESULT@ · USB Audio · @DATE@</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f9;color:#17293d;font:15px/1.5 system-ui;font-variant-numeric:tabular-nums}
+main,header>div{max-width:1250px;margin:auto;padding:22px}header{background:#12293e;color:white;border-bottom:4px solid #1ec7af}
+nav,.bar{display:flex;align-items:center;gap:10px;flex-wrap:wrap}nav{font-size:13px;letter-spacing:.06em}
+header a{color:#96e4ed}a{color:#006b85;text-decoration:none}a:hover{text-decoration:underline}
+h1{font-size:30px;letter-spacing:-.03em;margin:18px 0 6px}h2{font-size:19px;margin:0 0 14px}
+section,details.panel{background:white;border:1px solid #dce4ec;border-radius:12px;padding:18px;margin-bottom:14px;overflow:auto}
+.tag,button,select,input{border:1px solid #c6d5e0;background:white;border-radius:6px;padding:7px 11px;font:inherit;color:#17334a}
+button,select,summary{cursor:pointer}button:hover{background:#e0f3f6}button:disabled{opacity:.45;cursor:default}
+input[type=number]{width:125px}.tag{font-size:13px;font-weight:700;border:none}.PASS,.planned{background:#d4faec;color:#006750}.FAIL,.bad{background:#ffe6df;color:#972b12}
+.muted,small,th{color:#566b80}table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;margin:10px 0}
+td,th{border-bottom:1px solid #e4ebf2;padding:7px 10px;font-size:14px}th{font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+pre,code{font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+pre{background:#11283b;color:#ccede8;padding:16px;border-radius:8px}summary{font-weight:600}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin:16px 0}
+svg{display:block;width:100%;background:#f4f8fb;border-radius:6px;cursor:crosshair}
+.IN{color:#006aba}.OUT{color:#00816e}.FB{color:#964da7}.focus{background:#fff4c6}
+.spacer{flex:1}#rows tr{cursor:pointer}#rows tr:not(.focus):hover{background:#eaf5ff}.timeline{overflow:auto;margin:12px 0}
+@media print{button,input,select,#viewer{display:none}section{break-inside:avoid}body{background:white}}
+</style>
+<header><div><nav><strong>USB EXERCISER</strong> / UAC2 <span class="spacer"></span>@DATE@ <b class="tag @RESULT@">@RESULT@</b></nav>
+<h1 id="title">USB Audio session</h1><div id="subtitle"></div></div></header>
+<main><div id="overview"></div><div id="streams"></div>
+<details class="panel"><summary>Host log</summary><pre>@HOST@</pre></details>
+<details class="panel"><summary>Firmware and equipment</summary><pre id="build"></pre></details>
+<details class="panel" id="enum"><summary>Enumeration and control requests</summary><div id="descriptors"></div></details>
+<section id="viewer"><h2>Packet explorer</h2>
+<div class="bar"><label>Microframe <input id="tick" type="number" min="0" value="0"></label>
+<label>Time (ms) <input id="time" type="number" min="0" step="any"></label>
+<select id="ep" aria-label="Endpoint"><option value="">All endpoints</option><option>Control</option><option>IN</option><option>OUT</option><option>FB</option><option>SOF</option></select>
+<select id="type" aria-label="Packet type"><option value="">All packets</option><option>SETUP</option><option>DATA0</option><option>DATA1</option><option>NAK</option><option>ACK</option><option>IN</option><option>OUT</option></select>
+<label><input id="flags" type="checkbox"> Gaps / errors</label><button id="go">Go</button></div>
+<div class="bar"><strong id="at"></strong><span class="spacer"></span>Zoom <input aria-label="Zoom" id="zoom" type="range" min="1" max="8" value="1"></div>
+<div class="timeline" id="diagram"></div>
+<div class="bar"><button id="prev">← Earlier</button><button id="next">Later →</button><small id="page"></small></div>
+<table><thead><tr><th>Time (ms)</th><th>µframe</th><th>Frame.slot</th><th>SOF + µs</th><th>Endpoint</th><th>Bytes</th><th>Transaction</th><th>Detail</th></tr></thead><tbody id="rows"></tbody></table>
+<small>Choose a row to see the packets and PCM words. Times start at the first captured packet.</small></section>
+</main>
+<script>
+"use strict";
+const s=@DATA@;
+const $=id=>document.getElementById(id), esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+const jump=(tick,label)=>`<button data-tick="${tick}">${esc(label)} ↗</button>`;
+const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8'};
+$('title').textContent=`${s.schedule} · ${s.mode} · ${s.rates.map(r=>r/1000).join(' → ')} kHz`;
+$('subtitle').textContent=`${s.seconds} s per stream · ${s.firmware}`;
+$('build').textContent=JSON.stringify({captured:s.captured,firmware:s.firmware,host:s.revision,images:s.images,toolchain:s.toolchain,adapters:s.adapters},null,2);
+const failure=s.failureTick;
+$('overview').innerHTML=`${s.error?`<section class="bad">${esc(s.error)} ${failure!=null?jump(failure,'First failure'):''}</section>`:''}
+<section><div class="bar"><strong>${s.pages.length?`${s.packets.toLocaleString()} packets · ${s.sof.toLocaleString()} SOFs · ${s.naks} control NAKs`:'No packet capture'}</strong>
+<span class="spacer"></span><a href="summary.json">JSON</a>${s.host?'<a href="host.log">Host log</a>':''}
+${s.pages.length?'<a href="beagle.tsv.gz">Raw trace ↓</a><a href="#viewer">Explore packets ↓</a>':''}</div>
+<p class="muted">8 channels · 32-bit subslots · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')} · ${s.recovery?'bounded recovery':'strict'}</p>
+${(s.issues||[]).slice(0,10).map(([t,x])=>jump(t,`${t}: ${x}`)).join(' ')}</section>`;
+$('enum').hidden=$('viewer').hidden=!s.pages.length;
+$('descriptors').innerHTML=`<p>${(s.descriptors||[]).map(esc).join('<br>')}</p>`+(s.controls||[]).map(([t,x])=>`<p>${jump(t,t)} ${esc(x)}</p>`).join('');
+function chart(series,key,unit){
+ const points=series.filter(p=>p[2][key]), values=points.flatMap(p=>p[2][key]);
+ if(!points.length)return '';
+ const min=Math.min(...values),max=Math.max(...values),y=v=>max===min?37:70-(v-min)*65/(max-min);
+ return `<div><b>${key}</b> <small>${+min.toFixed(3)} – ${+max.toFixed(3)} ${unit}</small>
+ <svg viewBox="0 0 330 76" aria-label="${key} over time">${points.map(([i,t,o])=>{
+ const [a,b]=o[key],x=3+324*i/series.length;
+ return `<path data-tick="${t}" d="M${x} ${y(b)-1}V${y(a)+1}" stroke="${colors[key.split(' ')[0]]}" stroke-width="1.6"><title>µframe ${t}: ${a.toFixed(3)}–${b.toFixed(3)} ${unit}</title></path>`}).join('')}</svg></div>`;
+}
+const results=(s.host||'').split(/^Stream \d+:/m).slice(1);
+$('streams').innerHTML=s.streams.map((stream,i)=>{
+ const {rate,endpoints,start,end,series,gaps}=stream;
+ const stats=(results[i]||'').split('\n').filter(line=>/Loopback|Recovery|mismatch|invalid IN/.test(line));
+ return `<section><div class="bar"><h2>${i+1} / ${rate.toLocaleString()} Hz</h2><span class="spacer"></span>${jump(start,`µframes ${start}–${end}`)}</div>
+ <table><tr><th>EP</th><th>Transactions</th><th>SOF offset (µs)</th><th>Interval (µs)</th><th>Payload B × count</th></tr>
+ ${Object.entries(endpoints).map(([name,d])=>`<tr><td class="${name}"><b>${name}</b></td><td>${d.count.toLocaleString()}</td><td>${us(d.low)} – ${us(d.high)}</td><td>${us(d.shortest)} – ${us(d.longest)}</td><td>${Object.entries(d.sizes).map(([k,v])=>`${k} × ${v}`).join(' · ')}</td></tr>`).join('')}</table>
+ ${gaps.slice(0,10).map(([t,x])=>jump(t,x)).join(' ')}
+ <div>${stats.map(esc).join('<br>')}</div>
+ <div class="charts">${['IN','OUT','FB'].map(k=>chart(series,k,k==='FB'?'Hz':'B')).join('')}${['IN','OUT','FB'].map(k=>chart(series,k+' offset','µs')).join('')}</div>
+ <small>Range per time bin · select a bar to open its microframe</small></section>`}).join('');
+let page=0,rows=[],filtered=[],cursor=0,target=0,busy=false;
+function diagram(tick){
+ target=tick;
+ $('tick').value=tick;
+ for(const tr of $('rows').querySelectorAll('tr[data-frame]')){
+   tr.classList.toggle('focus',Number(tr.dataset.frame)===tick);
+ }
+ const items=rows.filter(r=>r[0]===tick);
+ $('at').textContent=`Microframe ${tick} · 125 µs`;
+ $('diagram').innerHTML=`<svg style="min-width:${860*+$('zoom').value}px" viewBox="0 0 1000 94">
+ ${Array.from({length:11},(_,i)=>`<path d="M${20+i*96} 20v70" stroke="#c4d6e2"/><text x="${20+i*96}" y="15" text-anchor="middle" font-size="12">${i*12.5}</text>`).join('')}
+ ${items.map((r,i)=>{const x=20+r[3]*.128,y=25+(i%4)*16;return `<rect x="${x}" y="${y}" width="${Math.max(3,r[4]*.128)}" height="11" fill="${colors[r[2]]||'#678'}"/><text x="${x+5+r[4]*.128}" y="${y+10}" font-size="12">${r[2]} ${us(r[3])}</text>`}).join('')}</svg>`;
+}
+function detail(r){
+ const lines=r[7].map(([t,k,h])=>`+${us(t)} µs  ${k}\n${h.match(/.{1,32}/g).map(x=>x.match(/../g).join(' ')).join('\n')}`);
+ if(['IN','OUT'].includes(r[2])&&r[4]){
+ const data=r[7][1][2].slice(2,-4).match(/.{8}/g)||[];
+ lines.push('PCM · little-endian words · channels 1–8');
+ for(let i=0;i<data.length;i+=8)lines.push(data.slice(i,i+8).map(x=>x.match(/../g).reverse().join('')).join('  '));
+ }
+ return lines.join('\n\n');
+}
+function draw(){
+ const part=filtered.slice(cursor,cursor+80);
+ $('rows').innerHTML=part.map(([t,time,ep,offset,size,text,flag,packets])=>`<tr data-frame="${t}" class="${flag?flag.startsWith('Planned')?'planned':'bad':t===failure?'bad':''}"><td>${(time/60000).toFixed(6)}</td><td>${t}</td><td>${Math.floor(t/8)%2048}.${t%8}</td><td>${us(offset)}</td><td class="${ep}">${ep}</td><td>${size}</td><td>${packets.map(p=>p[1]).join(' → ')}</td><td>${esc(flag||text)}</td></tr>`).join('');
+ Array.from($('rows').children).forEach((tr,i)=>tr.onclick=()=>{
+   diagram(part[i][0]);
+   if(tr.nextSibling?.classList.contains('detail'))return tr.nextSibling.remove();
+   tr.insertAdjacentHTML('afterend',`<tr class="detail"><td colspan="8"><pre>${esc(detail(part[i]))}</pre></td></tr>`);
+ });
+ $('page').textContent=`Block ${page+1} / ${s.pages.length} · ${part.length?`${cursor+1}–${cursor+part.length} of ${filtered.length}`:'No matches in this direction'}`;
+ $('prev').disabled=!page&&!cursor;$('next').disabled=page===s.pages.length-1&&cursor+80>=filtered.length;
+ if(part.length)diagram(part[0][0]);
+}
+let direction=1,seek=0,byTime=false;
+function load(n,dir,from,time=false){
+ if(busy)return;
+ direction=dir;seek=from;byTime=time;
+ while(n>=0&&n<s.pages.length){
+ const meta=s.pages[n];
+ if((!$('ep').value||meta[4].includes($('ep').value))&&(!$('flags').checked||meta[5]))break;
+ n+=dir;
+ }
+ if(n<0||n>=s.pages.length){$('page').textContent='No more matches';$('rows').replaceChildren();return}
+ busy=true;page=n;
+ const script=document.createElement('script');script.src=`trace/${n}.js`;
+ script.onload=()=>script.remove();script.onerror=()=>{busy=false;$('page').textContent='Missing trace block'};
+ document.head.append(script);
+}
+async function loadPage(encoded){
+ try{
+ const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+ const stream=new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+ rows=await new Response(stream).json();
+ filtered=rows.filter(r=>(!$('ep').value||r[2]===$('ep').value)&&(!$('flags').checked||r[6]||r[0]===failure)&&(!$('type').value||r[7].some(p=>p[1]===$('type').value)));
+ busy=false;
+ cursor=direction<0?Math.max(0,filtered.length-80):filtered.findIndex(r=>r[byTime?1:0]>=seek);
+ if((cursor<0||!filtered.length)&&s.pages[page+direction])return load(page+direction,direction,0);
+ if(cursor<0){filtered=[];cursor=0}
+ draw();
+ }catch(e){busy=false;$('page').textContent=String(e)}
+}
+function go(t,time=false){
+ const n=s.pages.findIndex(m=>m[time?3:1]>=t);
+ if(n<0){$('page').textContent='Beyond capture';return}
+ target=t;load(n,1,t,time);
+}
+$('go').onclick=()=> $('time').value?go(+$('time').value*60000,true):go(+$('tick').value);
+$('tick').oninput=()=>{$('time').value=''};
+for(const id of ['ep','flags','type'])$(id).onchange=$('go').onclick;
+$('zoom').oninput=()=>diagram(target);
+$('next').onclick=()=>{if(cursor+80>=filtered.length)load(page+1,1,0);else{cursor+=80;draw()}};
+$('prev').onclick=()=>{if(!cursor)load(page-1,-1,0);else{cursor=Math.max(0,cursor-80);draw()}};
+document.addEventListener('click',e=>{
+ const link=e.target.closest('[data-tick]');if(!link)return;
+ $('time').value=$('type').value=$('ep').value='';$('flags').checked=false;
+ go(+link.dataset.tick);$('viewer').scrollIntoView();
+});
+if(s.pages.length)go(failure??s.streams[0]?.start??0);
+</script></html>

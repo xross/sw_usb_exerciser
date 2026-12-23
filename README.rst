@@ -11,7 +11,8 @@ The test PC controls the two debug adapters. It does not carry USB audio.
 The application uses the non-blocking packet API in
 `lib_xuh <https://github.com/xross/lib_xuh>`_. By default, the host schedules
 ready packets. The exerciser can also specify token order and timing,
-apply repeatable jitter and omit a transaction.
+apply repeatable jitter and omit consecutive transactions. Each run
+produces an offline HTML report. A Beagle capture adds a packet viewer.
 
 Hardware
 ========
@@ -116,7 +117,7 @@ from SOF. The offsets determine the order. For example, this sends IN at
 The data endpoints start on the next microframe after stream setup.
 Feedback stays on the USB frame boundary. Leave at least 24 µs between
 offsets for a packet and the next slot scan. All offsets, including jitter,
-must be between 8 and 90 µs. The Beagle checks each token against its
+must be between 8 and 96 µs (112 µs for feedback). The Beagle checks each token against its
 requested offset with a tolerance of 0.5 µs.
 
 ``XUH_AUDIO_JITTER_US=4`` moves the entire group 4 µs early or late.
@@ -126,21 +127,78 @@ microframes, so feedback sees both extremes. For example::
     export XUH_AUDIO_JITTER_US=4
     XUH_AUDIO_RATES=48000,44100,192000 python -m pytest -vs tests/test_uac2.py
 
-``XUH_AUDIO_SKIP`` omits one transaction per stream. Specify the endpoint
+Boundary stress
+---------------
+
+Use a profile name instead of a list of offsets. Run the same test at
+all six rates without rebuilding the application::
+
+    unset XUH_AUDIO_JITTER_US XUH_AUDIO_SKIP XUH_AUDIO_RECOVERY
+    export XUH_AUDIO_RATES=44100,48000,88200,96000,176400,192000
+    for profile in extreme move-in move-out move-fb random sweep; do
+        XUH_AUDIO_SCHEDULE=$profile python -m pytest -vs tests/test_uac2.py
+    done
+
+* ``extreme`` interchanges IN and OUT between 8 and 90 µs every
+  microframe. Each direction alternates between 43 and 207 µs service
+  intervals. Feedback stays at 49 µs.
+* ``move-in`` and ``move-out`` move only the selected data endpoint.
+  The other stays at 49 µs. Feedback takes the free slot when due.
+* ``move-fb`` alternates feedback between 8 and 112 µs on successive
+  USB frames. IN stays at 35 µs and OUT at 75 µs.
+* ``random`` permutes the endpoints and chooses offsets in the ranges
+  8–20, 44–56 and 80–92 µs. Set ``XUH_AUDIO_SEED`` (0 to 1000000,
+  default 1) to repeat the same positions on every stream.
+* ``sweep`` moves each slot 1 µs per microframe from 8 to 94 µs,
+  with a 29 µs separation. Slots wrap independently.
+
+The default tests startup as well as steady-state operation. To separate
+late initial capture from steady-state stress, set ``XUH_AUDIO_PRIME=80``.
+The first 10 ms use IN at 8 µs, OUT at 49 µs and feedback at 90 µs.
+The programmed schedule starts at microframe 80. All samples, including
+the first 10 ms, must pass the same checks.
+
+Fault injection
+---------------
+
+``XUH_AUDIO_SKIP`` omits one or more transactions per stream. Specify the endpoint
 and the zero-based microframe index. For feedback, specify the start of
 an eight-microframe group; the host omits the feedback poll in that group.
-Allow at least 80 microframes before and after the omission::
+The optional third field is the number of consecutive transactions
+(1 to 128). Allow at least 80 microframes before and after the omission.
+Use index zero for IN to delay initial capture. For example::
 
     XUH_AUDIO_SKIP=IN:4000  python -m pytest -vs tests/test_uac2.py
     XUH_AUDIO_SKIP=OUT:4000 python -m pytest -vs tests/test_uac2.py
     XUH_AUDIO_SKIP=FB:4000  python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SKIP=FB:4000:16 python -m pytest -vs tests/test_uac2.py
 
 The host sends the next OUT samples at the next service opportunity.
 It keeps the most recent feedback value until the next poll. Each
 endpoint must resume on its original schedule. Only the specified gap
 is allowed. The loopback comparison still requires every returned
 sample in order. A discontinuity fails the test even if USB service
-resumes. Unset all three variables for the normal scheduler.
+resumes. The frame total accounts for the omitted intervals.
+
+``XUH_AUDIO_RECOVERY=1`` explicitly selects a different test for an IN or
+OUT fault. It requires loopback mode and a Beagle. For example::
+
+    export XUH_AUDIO_RATES=48000 XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
+    export XUH_AUDIO_RECOVERY=1
+    XUH_AUDIO_SKIP=IN:0:16 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SKIP=IN:4000:64 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SKIP=OUT:4000:16 python -m pytest -vs tests/test_uac2.py
+
+An IN gap can cause a FIFO overflow. Only forward jumps of whole frames
+are allowed. The trace checker bounds total loss to the omitted packet
+count plus 32 packets of FIFO margin, at the maximum frames per packet
+for the rate. An OUT gap can cause underflow. Only complete silent frames
+are allowed. The next non-silent frame must be the next playback frame.
+The exception window starts at the requested gap and ends 40 microframes
+(5 ms) after service resumes. The test checks channel tags, sample sequence
+and USB service throughout. It reports observed loss and silence; it
+does not infer an internal FIFO state from USB packets alone. Unset all
+``XUH_AUDIO_*`` options except mode, rates and duration for a normal run.
 
 What the test checks
 ====================
@@ -212,3 +270,39 @@ The control IN to ACK gap is an estimate. The check subtracts the data
 packet wire time, including SYNC, bit stuffing and EOP, from the difference
 between packet start times. The analyser resolution is 16.67 ns. This
 diagnostic is not an electrical compliance test.
+
+Session reports
+===============
+
+The hardware test writes one directory per session under ``reports/``
+or ``XUH_REPORT_DIR``. Archive the whole directory in Jenkins. It contains
+``index.html``, ``summary.json``, the available host log and, with the
+analyser, ``beagle.tsv.gz`` and indexed ``trace/`` blocks. Use a current
+browser with JavaScript and gzip DecompressionStream support. No external
+scripts or network connection are required. Open ``index.html`` from disk.
+Select a chart bar, a gap or the first failure to inspect that microframe.
+Select a transaction for packet bytes and PCM words. The packet diagram
+shows measured token starts and approximate payload widths, not bit stuffing.
+
+Set ``XUH_DEVICE_REV`` to identify the device build and loopback path.
+Set ``XUH_HOST_REV`` for a build outside a Git checkout. The report also
+records the image hashes, adapters, toolchain path and schedule. Raw captures
+can be large. Set an archive retention policy appropriate to the test duration.
+To recheck a saved directory containing ``host.log`` and ``beagle.tsv``,
+supply the original settings, for example::
+
+    python tests/report.py /path/to/run --seconds 1 --rates 44100,48000 --order extreme
+    python tests/report.py /path/to/run --seconds 1 --order IN:14,FB:42,OUT:70 --skip OUT:4000:16 --recovery
+
+The optional read-only catalogue binds only to the loopback interface.
+It lists completed sessions, filters by result or text and serves a ZIP
+of each report. Start it on the capture machine::
+
+    python tests/serve_reports.py "${XUH_REPORT_DIR:-reports}" --port 8773
+
+For a remote host, forward the port from the viewing machine::
+
+    ssh -N -L 127.0.0.1:8773:127.0.0.1:8773 macmini
+
+Open ``http://127.0.0.1:8773/``. The catalogue is separate from the
+test runner. It has no build, board control or upload functions.
