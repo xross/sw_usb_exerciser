@@ -1,0 +1,8 @@
+build*/
+bin/
+*.xe
+*.o
+manifest.txt
+.venv/
+__pycache__/
+.pytest_cache/
