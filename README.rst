@@ -3,8 +3,9 @@ sw_usb_exerciser: USB exerciser
 ###############################
 
 ``app_xuh_uac2`` tests eight-channel USB Audio Class 2 playback, capture
-and explicit feedback at 48 kHz. It runs on an XK-EVK-XU316 connected
-directly to an XK-AUDIO-316-MC running the XMOS USB Audio Reference Design.
+and explicit feedback at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
+It runs on an XK-EVK-XU316 connected to an XK-AUDIO-316-MC running the
+XMOS USB Audio Reference Design.
 The test PC controls the two debug adapters. It does not carry USB audio.
 
 The application uses the generic scheduler and non-blocking packet API in
@@ -56,9 +57,8 @@ serial numbers. Reserve both boards before running the test::
     export XUH_DEVICE_XE="$app/bin/2AMi8o8xxxxxx/app_usb_aud_xk_316_mc_2AMi8o8xxxxxx.xe"
     XUH_AUDIO_MODE=loopback python -m pytest -vs tests/test_uac2.py
 
-The test loads the device into RAM, starts the host with xSCOPE and
-requires the selected mode's pass message within 15 seconds of starting
-the host. To run with the normal device firmware, rebuild both images in
+The test loads the device into RAM and starts the host with xSCOPE.
+To run with the normal device firmware, rebuild both images in
 the same directories and select duplex mode::
 
     cmake -S "$app" -B "$app/build" -DEXTRA_BUILD_FLAGS=
@@ -67,29 +67,66 @@ the same directories and select duplex mode::
     xmake -C build -j3
     XUH_AUDIO_MODE=duplex python -m pytest -vs tests/test_uac2.py
 
+Rate changes and restarts
+=========================
+
+The default is one two-second stream at 48000 Hz. Use ``XUH_AUDIO_RATES``
+to select up to 32 streams, in order. Set ``XUH_AUDIO_SECONDS`` to the
+duration of each stream (1 to 600 whole seconds). Both modes use the same
+arguments. No rebuild is necessary to change the sequence. For example,
+with the loopback images and both boards reserved::
+
+    export XUH_AUDIO_MODE=loopback
+    XUH_AUDIO_RATES=44100 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_RATES=44100,44100 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_RATES=48000,88200,96000,176400,192000,44100 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SECONDS=60 XUH_AUDIO_RATES=44100 python -m pytest -vs tests/test_uac2.py
+
+The host enumerates the device once per test. It claims the endpoints
+once and sets the clock before the first stream. Between streams it
+stops both interfaces. A repeated rate tests a restart without a clock
+write. A new rate changes the clock while both interfaces are idle.
+The host reads the clock back before each start. Pyxrun passes the
+duration followed by the rates as application arguments. Its timeout
+allows 15 seconds for startup and one extra second per stream.
+
+For a separate enumeration at each rate, run each test independently::
+
+    for rate in 44100 48000 88200 96000 176400 192000; do
+        XUH_AUDIO_RATES=$rate python -m pytest -vs tests/test_uac2.py || break
+    done
+
+On the reference device with ``lib_xua`` at ``12b412c3``, the loopback
+restart tests can detect samples from the previous stream or a missing
+first OUT packet in the return path. A successful USB transfer does not
+guarantee that the device played every sample. These are test failures.
+
 What the test checks
 ====================
 
 The client selects a single programmable internal clock and alternate
 setting 1 on each AudioStreaming interface. It requires eight channels
-of Type I PCM in four-byte subslots. It sets the clock to 48000 Hz and
-reads it back before starting capture and playback.
+of Type I PCM in four-byte subslots.
 
 One task keeps a packet active on each of three endpoints. Playback starts
-at six sample frames per microframe. The client adds the latest 16.16
-feedback value for each new packet and carries the fractional part forward.
-After two seconds it drains all slots and sets both interfaces to alternate
-setting 0.
+at the selected rate divided by 8000, in 16.16 fixed point. The client
+adds the latest feedback value for each new packet and carries the
+fractional part forward.
+At the end of each stream it drains all slots and sets both interfaces to
+alternate setting 0.
 
-* Both modes require 16000 packets per data endpoint and 2000 feedback
-  packets with no transfer errors or service gaps. Each IN packet must
-  contain five to seven complete sample frames. The total must be within
-  160 frames of 96000. Feedback must be within 0.01 of six frames per
-  microframe.
-* Loopback mode allows up to 480 frames of initial silence. It then
+* Both modes require 8000 packets per data endpoint and 1000 feedback
+  packets per second with no transfer errors or service gaps. At a
+  fractional rate, packets must contain one of the two adjacent whole
+  frame counts (five or six at 44100 Hz). At an integer rate they can
+  differ by one frame from nominal. Each direction's frame total must
+  be within 80 frames per second of the target. Feedback must be within
+  0.01 frame per microframe of nominal.
+* Loopback mode allows up to 10 ms of initial silence per stream. It then
   compares each returned sample on all eight channels against a pattern
-  that encodes the channel and frame number, starting at frame zero. The
-  last few transmitted frames can still be in the device when capture
+  that encodes the channel and a 17-bit frame counter. The counter starts
+  at zero on each restart and wraps every 131072 frames. The last few
+  transmitted frames can still be in the device when capture
   stops. The test checks the returned frames only.
 * Duplex mode sends a 1 kHz sine on channels 1 and 2 and silence on the
   other channels. Capture peaks and rising crossings are diagnostics.
@@ -113,13 +150,21 @@ Omit ``BEAGLE_SERIAL`` to run without the analyser. The test prints the
 path to ``beagle.tsv`` in the pytest temporary directory. Each row contains
 the start and duration in 60 MHz ticks, read status, event flags and the
 packet bytes in hex. The capture includes the two resets before enumeration.
+Keep the test PC awake during capture. For an SSH session on macOS, run
+``caffeinate -uis python -m pytest -vs tests/test_uac2.py`` with the
+test variables exported. A blocked analyser read fails the test and the
+reader process stops before the boards are released.
 
-The independent check expects the ``2AMi8o8xxxxxx`` endpoint map. It checks
-high-speed negotiation, SOF numbers and spacing (7500 ± 10 analyser ticks),
-packet status, DATA0, service intervals, payload sizes and feedback values.
-It reports control NAKs, endpoint order and offsets from SOF. In loopback
-mode it checks the transmitted pattern and compares the returned bytes
-with the transmitted bytes after startup silence.
+The independent check expects the ``2AMi8o8xxxxxx`` endpoint map, clock
+source 41 and streaming interfaces 1 and 2. It checks clock writes,
+readbacks, interface changes, high-speed negotiation, SOF numbers and
+spacing (7500 ± 10 analyser ticks), packet status, DATA0, service
+intervals, payload sizes and feedback values.
+It reports control NAKs, packet size counts, endpoint order and offsets
+from SOF. In loopback mode it checks both directions against the expected
+sample sequence. The checker processes the trace one packet at a time.
+Allow approximately 15 MB of trace storage per second at 48000 Hz and
+52 MB per second at 192000 Hz.
 
 The control IN to ACK gap is an estimate. The check subtracts the data
 packet wire time, including SYNC, bit stuffing and EOP, from the difference
