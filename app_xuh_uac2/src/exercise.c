@@ -4,7 +4,9 @@
 #include <syscall.h>
 #include "uac2.h"
 
-enum { UNITY = 65536, MAX_STREAMS = 32 };
+/* Stop playback TAIL microframes before capture, as an application does.
+ * The device can then return every frame before its interfaces are cleared. */
+enum { UNITY = 65536, MAX_STREAMS = 32, TAIL = 80 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
 static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
@@ -21,7 +23,8 @@ typedef struct {
 enum { PLAYBACK = 1, CAPTURE, FEEDBACK };
 enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
 /* Keep the stream running. Each 300-microframe window contains one
- * omission of 1..128 consecutive polls, starting at index 160. */
+ * omission of 1..128 consecutive IN or OUT transactions, starting at
+ * index 160. */
 enum { GAP_SWEEP = 129, GAP_PERIOD = 300, GAP_START = 160, GAP_TOTAL = 128 * 129 / 2 };
 static struct {
     unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime;
@@ -29,8 +32,8 @@ static struct {
 
 static unsigned omitted(unsigned ep)
 {
-    if (plan.count == GAP_SWEEP && ep == CAPTURE) return GAP_TOTAL;
-    return ep == plan.skip ? plan.count : 0;
+    if (ep != plan.skip) return 0;
+    return plan.count == GAP_SWEEP ? GAP_TOTAL : plan.count;
 }
 
 /* Derive each position from the service index. Completion order and missed
@@ -75,7 +78,7 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
 
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
     unsigned index = s->count * period;
-    if (endpoint == CAPTURE && plan.count == GAP_SWEEP) {
+    if (endpoint == plan.skip && plan.count == GAP_SWEEP) {
         index = s->count ? s->target - plan.start + 1 : 0;
         if (index % GAP_PERIOD == GAP_START && index / GAP_PERIOD < 128)
             index += index / GAP_PERIOD + 1;
@@ -96,6 +99,7 @@ static uint32_t sample(unsigned frame, unsigned channel)
 }
 
 static unsigned checked, mismatches, silence;
+static unsigned final_frame, trailing; /* Set after the last OUT submission. */
 static unsigned lost, muted, recovery_tick, gap_lost, gap_index, gap_length;
 static unsigned first_frame, first_channel;
 static uint32_t first_expected, first_received;
@@ -118,6 +122,12 @@ static void check_frame(const uint32_t *data, unsigned tick)
     if (!checked && !data[0]) {
         for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
         ++silence;
+        return;
+    }
+    /* After the last playback frame only silence can follow. */
+    if (final_frame && checked + lost == final_frame) {
+        for (unsigned ch = 0; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
+        ++trailing;
         return;
     }
     /* Only the named fault may break continuity, and only for 5 ms after
@@ -146,7 +156,7 @@ static void check_frame(const uint32_t *data, unsigned tick)
 static void reset_signal(unsigned rate)
 {
     (void)rate;
-    checked = mismatches = silence = 0;
+    checked = mismatches = silence = final_frame = trailing = 0;
     lost = muted = recovery_tick = gap_lost = 0;
     gap_index = plan.at;
     gap_length = plan.count == GAP_SWEEP ? 1 : plan.count;
@@ -154,15 +164,23 @@ static void reset_signal(unsigned rate)
 
 static int check_signal(unsigned rate)
 {
-    printf("Loopback frames %u startup silence %u mismatched samples %u\n",
-           checked, silence, mismatches);
+    printf("Loopback frames %u startup silence %u trailing silence %u mismatched samples %u\n",
+           checked, silence, trailing, mismatches);
+    if (checked + lost != final_frame)
+        printf("Returned %u of %u playback frames\n", checked + lost, final_frame);
     if (plan.recover)
         printf("Recovery: %u lost frames, %u silent frames, last disturbance ends at tick %u\n",
                lost, muted, recovery_tick);
     if (mismatches)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
-    return mismatches || silence > rate / 100 || !checked; /* Allow 10 ms to prime. */
+    /* Allow 10 ms to prime. Every transmitted frame must return. */
+    return mismatches || silence > rate / 100 || !checked || checked + lost != final_frame;
+}
+
+static void playback_complete(unsigned frames)
+{
+    final_frame = frames;
 }
 #else
 /* Resample the 48-point sine table at 1 kHz. */
@@ -211,6 +229,11 @@ static int check_signal(unsigned rate)
            peak[0], peak[1], crossings[0], crossings[1]);
     return 0; /* No external signal required for the USB test. */
 }
+
+static void playback_complete(unsigned frames)
+{
+    (void)frames;
+}
 #endif
 
 static void record(Statistics *s, XUH_Ep ep, unsigned period, int result)
@@ -239,7 +262,7 @@ static int stream(const Audio *audio, unsigned seconds)
     Statistics out = empty, in = empty, fb = empty;
     const unsigned packets = MICROFRAMES * seconds;
     const unsigned in_packets = packets - omitted(CAPTURE);
-    const unsigned out_packets = packets - omitted(PLAYBACK);
+    const unsigned out_packets = packets - omitted(PLAYBACK) - TAIL;
     const unsigned rate = audio->rate;
     const unsigned min_frames = (rate - 1) / MICROFRAMES;
     const unsigned max_frames = rate / MICROFRAMES + 1;
@@ -318,6 +341,7 @@ static int stream(const Audio *audio, unsigned seconds)
             status = submit(&out, PLAYBACK, audio->out, playback, frames * FRAME_BYTES);
             active_out = !status;
             if (active_out) sent += frames;
+            if (active_out && out.count + 1 == out_packets) playback_complete(sent);
         }
         if (!status && !active_in && !in.count) {
             status = submit(&in, CAPTURE, audio->in, capture[0], 0);
@@ -338,7 +362,7 @@ static int stream(const Audio *audio, unsigned seconds)
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
            abs((int)received - (int)(seconds * rate - omitted(CAPTURE) * rate / MICROFRAMES)) > (int)(packets / 100) ||
-           abs((int)sent - (int)(seconds * rate - omitted(PLAYBACK) * rate / MICROFRAMES)) > (int)(packets / 100);
+           abs((int)sent - (int)(seconds * rate - (omitted(PLAYBACK) + TAIL) * rate / MICROFRAMES)) > (int)(packets / 100);
 }
 
 static unsigned argument(const char *arg)
@@ -383,13 +407,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
         int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
                     (plan.prime == 0 || plan.prime == 80) &&
                     (!plan.profile || !plan.jitter) && plan.jitter <= 40 && plan.skip <= FEEDBACK &&
-                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.skip == CAPTURE &&
+                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.skip != FEEDBACK &&
                      plan.recover && seconds == 5 && plan.at == GAP_START)) &&
                     !!plan.count == !!plan.skip && plan.recover <= 1 &&
                     (!plan.recover || plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
                     (plan.at >= 80 || (!plan.at && (!plan.skip || plan.skip == CAPTURE))) &&
                     plan.at <= 4800000 && plan.at + plan.count * (plan.skip == FEEDBACK ? FB_PERIOD : 1)
-                        <= seconds * MICROFRAMES - 80 &&
+                        <= seconds * MICROFRAMES - 80 - TAIL &&
                     (plan.skip != FEEDBACK || plan.at % FB_PERIOD == 0);
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
             unsigned us = plan.offset[ep];

@@ -8,6 +8,7 @@ DATA0, DATA1, ACK, NAK = 0xc3, 0x4b, 0xd2, 0x5a
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
 PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
 FRAME_BYTES = 32
+TAIL = 80  # The host stops playback this many microframes before capture.
 
 
 class Schedule:
@@ -42,10 +43,10 @@ class Schedule:
         assert 0 <= jitter and 8 <= times[0] - jitter
         assert all(t + jitter <= (112 if ep == FEEDBACK else 96) for ep, t in self.offsets.items())
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
-        self.sweep = skip == "IN:sweep"
+        self.sweep = skip in ("IN:sweep", "OUT:sweep")
         if self.sweep:
-            assert seconds == 5 and recovery, "IN:sweep requires five seconds and recovery checking"
-            self.skip, self.at, self.count = CAPTURE, 160, 129
+            assert seconds == 5 and recovery, "A sweep requires five seconds and recovery checking"
+            self.skip, self.at, self.count = self.endpoints[skip[:-6]], 160, 129
             self.gaps = {160 + 300 * i: i + 1 for i in range(128)}
             # Transaction counts immediately before each gap, excluding all
             # prior omissions. Independent of the host's running target tick.
@@ -58,7 +59,7 @@ class Schedule:
             self.skip = self.endpoints[name.strip().upper()]
             self.at = int(tick)
             assert self.at >= 80 or (self.at == 0 and self.skip == CAPTURE)
-            assert self.at + self.count * PERIOD[self.skip] <= seconds * 8000 - 80
+            assert self.at + self.count * PERIOD[self.skip] <= seconds * 8000 - 80 - TAIL
             assert self.at % PERIOD[self.skip] == 0, "Feedback is due every eighth microframe"
             self.gaps = {self.at: self.count}
         assert not recovery or self.skip in (CAPTURE, PLAYBACK)
@@ -113,7 +114,7 @@ class Schedule:
     def check(self, ep, count, start, tick, offset):
         index = tick - start
         due = count * PERIOD[ep]
-        if self.sweep and ep == CAPTURE:
+        if self.sweep and ep == self.skip:
             n = bisect_right(self.before, count)
             due += n * (n + 1) // 2
         elif ep == self.skip and due >= self.at:
@@ -152,8 +153,12 @@ def packets(path):
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback, schedule=None):
+    def __init__(self, rate, loopback, schedule=None, seconds=None):
         self.rate = rate
+        # Number of OUT packets in a complete stream, if known.
+        self.playback_packets = seconds and (
+            seconds * 8000 - TAIL - (schedule.omitted(PLAYBACK) if schedule else 0))
+        self.tail = 0
         self.loopback = loopback
         self.schedule = schedule
         self.start = None
@@ -167,6 +172,7 @@ class AudioStream:
         self.silence = 0
         self.lost = self.muted = self.recovered = 0
         self.gap_loss = Counter()
+        self.gap_muted = Counter()
         self.order = Counter()
         self.tick = None
         self.tokens = []
@@ -208,14 +214,22 @@ class AudioStream:
             for index, samples in enumerate(iter_unpack("<8I", payload), self.frames[ep]):
                 frame = index
                 if ep == CAPTURE:
-                    frame -= self.silence + self.muted
+                    frame -= self.silence + self.muted + self.tail
                     if not frame and not any(samples):
                         self.silence += 1
                         continue
                     frame += self.lost
+                    # After the last playback frame only silence can follow.
+                    if (self.count[PLAYBACK] == self.playback_packets
+                            and frame == self.frames[PLAYBACK] and not any(samples)):
+                        self.tail += 1
+                        continue
                     if recover:
                         if plan.skip == PLAYBACK and not any(samples):
                             self.muted += 1
+                            self.gap_muted[at] += 1
+                            assert self.gap_muted[at] <= (length + 32) * (self.rate // 8000 + 1), (
+                                f"Excessive silence at {tick} after {length} missed OUT")
                             self.recovered = tick - self.start + 1
                             continue
                         if plan.skip == CAPTURE:
@@ -239,7 +253,8 @@ class AudioStream:
     def finish(self, seconds):
         for ep, period in PERIOD.items():
             omitted = self.schedule.omitted(ep) if self.schedule else 0
-            assert self.count[ep] == seconds * 8000 // period - omitted, (ep, self.count[ep])
+            assert self.count[ep] == (seconds * 8000 - (TAIL if ep == PLAYBACK else 0)) // period - omitted, (
+                ep, self.count[ep])
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
                   f"{min(offsets)/60:.3f}..{max(offsets)/60:.3f} us")
@@ -248,14 +263,18 @@ class AudioStream:
               f"token order {dict(self.order)}")
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
-            missing = self.schedule.omitted(ep) if self.schedule else 0
+            missing = (self.schedule.omitted(ep) if self.schedule else 0) + (TAIL if ep == PLAYBACK else 0)
             assert abs(self.frames[ep] - int(self.rate * seconds - missing * self.rate // 8000)) <= 80 * seconds
         if self.loopback:
             assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
-            matched = (self.frames[CAPTURE] - self.silence - self.muted) * 8
+            returned = self.frames[CAPTURE] - self.silence - self.muted - self.tail
+            assert returned + self.lost == self.frames[PLAYBACK], (
+                f"Returned {returned + self.lost} of {self.frames[PLAYBACK]} playback frames")
+            matched = returned * 8
             if self.schedule and self.schedule.recovery:
                 print(f"Beagle recovery: lost {self.lost}, muted {self.muted}, end tick {self.recovered}")
-            print(f"Beagle: {self.silence} silent frames, {matched} matching samples")
+            print(f"Beagle: {self.silence} silent frames, {matched} matching samples, "
+                  f"{self.tail} silent frames after the last playback frame")
 
 
 def ack_gap_ns(data, ticks):
@@ -338,7 +357,7 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                 assert expected and control == expected[0], (tick, control, expected[:1])
                 expected.pop(0)
                 if control == (1, 1):
-                    current = AudioStream(rates[completed], mode == "loopback", schedule)
+                    current = AudioStream(rates[completed], mode == "loopback", schedule, seconds)
                 elif control == (1, 0):
                     current.finish(seconds)
                     completed += 1

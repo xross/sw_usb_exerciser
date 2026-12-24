@@ -17,7 +17,7 @@ import sys
 from uuid import uuid4
 
 from uac2_trace import (ACK, CAPTURE, DATA0, DATA1, FEEDBACK, IN, NAK, OUT, PERIOD,
-                        PLAYBACK, SETUP, SOF, Schedule, check_trace)
+                        PLAYBACK, SETUP, SOF, TAIL, Schedule, check_trace)
 
 HERE = Path(__file__).resolve().parent
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
@@ -82,20 +82,31 @@ class GapMeasurements:
         self.schedule = schedule
         self.expected = None
         self.case = None
+        self.out = schedule.skip == PLAYBACK
         stream["sweep"] = []
+        stream["sweepEndpoint"] = LABEL[schedule.skip]
 
     def observe(self, tick, data):
         index = tick - self.stream["start"]
         at, length = self.schedule.window(index)
         if length and (not self.case or self.case["missed"] != length):
-            self.case = dict(missed=length, tick=tick, lost=0, backward=0, corrupt=0, late=0, events=[])
+            self.case = dict(missed=length, tick=tick, lost=0, backward=0, corrupt=0, late=0, silent=0, events=[])
             self.stream["sweep"].append(self.case)
         if len(data) % 32 or not data:
             if self.case:
                 self.case["corrupt"] += 1
             return
         for words in iter_unpack("<8I", data):
-            if self.expected is None and not any(words):
+            if not any(words) and index >= 5 * 8000 - TAIL:
+                continue  # Playback has stopped. The strict check covers the end of the stream.
+            if not any(words) and (self.expected is None or self.out):
+                # Startup silence, or underflow after missed OUT transactions.
+                case = self.case
+                if case and self.expected is not None:
+                    case["silent"] += 1
+                    case["mute"] = [case.get("mute", [tick])[0], tick]
+                    if tick - case["tick"] >= case["missed"] + 40:
+                        case["late"] += 1
                 continue
             frame = (words[0] >> 8) & 0x1ffff
             if self.case:

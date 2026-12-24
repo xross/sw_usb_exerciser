@@ -165,7 +165,8 @@ Fault injection
 and the zero-based microframe index. For feedback, specify the start of
 an eight-microframe group; the host omits the feedback poll in that group.
 The optional third field is the number of consecutive transactions
-(1 to 128). Allow at least 80 microframes before and after the omission.
+(1 to 128). Allow at least 80 microframes before the omission and 160
+after it.
 Use index zero for IN to delay initial capture. For example::
 
     XUH_AUDIO_SKIP=IN:4000  python -m pytest -vs tests/test_uac2.py
@@ -200,11 +201,12 @@ and USB service throughout. It reports observed loss and silence; it
 does not infer an internal FIFO state from USB packets alone. Unset all
 ``XUH_AUDIO_*`` options except mode, rates and duration for a normal run.
 
-Sweep all 128 IN gap lengths
-----------------------------
+Sweep all 128 gap lengths
+-------------------------
 
-Use ``IN:sweep`` with recovery checks and a five-second stream. For
-example, to collect a separate report for each rate even if one fails::
+Use ``IN:sweep`` or ``OUT:sweep`` with recovery checks and a five-second
+stream. For example, to collect a separate report for each rate even if
+one fails::
 
     export XUH_AUDIO_MODE=loopback XUH_AUDIO_SECONDS=5
     export XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
@@ -216,11 +218,18 @@ example, to collect a separate report for each rate even if one fails::
     test "$failed" = 0
 
 Gap N starts at microframe ``160 + 300 * (N - 1)`` and omits N IN polls.
-This gives 31744 IN, 40000 OUT and 5000 feedback transactions. There is
+This gives 31744 IN, 39920 OUT and 5000 feedback transactions. There is
 no restart between gaps. FIFO occupancy can depend on earlier gaps. Use
 ``IN:4000:N`` for a separate test of a single gap. The report lists each
 gap and links to forward and backward frame steps. The diagnostic scan
 continues after the first error. A backward step always fails the test.
+
+``OUT:sweep`` omits N OUT transactions at the same positions. This gives
+40000 IN, 31664 OUT and 5000 feedback transactions. For each gap the
+checker allows only complete silent frames, bounded as for an IN gap,
+and then requires the next playback frame. A forward or backward step
+fails the test. The report lists the silent frames for each gap and
+links to the first and last one.
 
 What the test checks
 ====================
@@ -233,11 +242,13 @@ One task keeps a packet active on each of three endpoints. Playback starts
 at the selected rate divided by 8000, in 16.16 fixed point. The client
 adds the latest feedback value for each new packet and carries the
 fractional part forward.
-At the end of each stream it drains all slots and sets both interfaces to
-alternate setting 0.
+The host stops playback 80 microframes (10 ms) before capture, as an
+application does when its audio ends. At the end of each stream it drains
+all slots and sets both interfaces to alternate setting 0.
 
 * Both modes require 8000 packets per data endpoint and 1000 feedback
-  packets per second, less any specified omission. Transfer errors and
+  packets per second, less any specified omission and the final 80 OUT
+  packets. Transfer errors and
   unexpected service gaps fail the test. At a
   fractional rate, packets must contain one of the two adjacent whole
   frame counts (five or six at 44100 Hz). At an integer rate they can
@@ -247,9 +258,8 @@ alternate setting 0.
 * Loopback mode allows up to 10 ms of initial silence per stream. It then
   compares each returned sample on all eight channels against a pattern
   that encodes the channel and a 17-bit frame counter. The counter starts
-  at zero on each restart and wraps every 131072 frames. The last few
-  transmitted frames can still be in the device when capture
-  stops. The test checks the returned frames only.
+  at zero on each restart and wraps every 131072 frames. Every
+  transmitted frame must return. Only silence can follow the last one.
 * Duplex mode sends a 1 kHz sine on channels 1 and 2 and silence on the
   other channels. Capture peaks and rising crossings are diagnostics.
   A pass does not establish analogue quality or channel mapping.
