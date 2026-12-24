@@ -48,7 +48,8 @@ the digital loopback images::
     cmake -G "Unix Makefiles" -S . -B build -DUAC2_LOOPBACK=ON
     xmake -C build -j3
 
-Install the test dependencies in a virtual environment. Set
+Install the test dependencies in a virtual environment with Python 3.10
+or later. Set
 ``XUH_HOST_ADAPTER`` and ``XUH_DEVICE_ADAPTER`` to the respective XTAG
 serial numbers. Reserve both boards before running the test::
 
@@ -351,3 +352,39 @@ For a remote host, forward the port from the viewing machine::
 
 Open ``http://127.0.0.1:8773/``. The catalogue is separate from the
 test runner. It has no build, board control or upload functions.
+
+Test plan and test report
+=========================
+
+``doc/rst/testplan.rst`` contains the requirements for the device and the
+test specifications of the regression. ``tests/test_regression.py`` has
+one test for each implemented specification, and
+``tests/test_trace_recovery.py`` checks the trace checker without hardware.
+A ``testplan`` marker gives each test the ID of its specification. A
+specification can set ``:rate:`` to select the sample rates of its test.
+
+With the images built, the boards reserved and the variables from
+`Optional Beagle USB 480 capture`_ exported, run the regression and build
+the report::
+
+    export XUH_DEVICE_REV="sw_usb_audio f5bd9db / lib_xua b46309c4 / I2S_LOOPBACK=1"
+    export XUH_REPORT_URL=http://127.0.0.1:8773
+    (cd tests && python -m pytest --junitxml=pytest_result.xml)
+    python -m pip install git+ssh://git@github.com/xmos/xmosdoc@feature/sphinx-needs
+    xmosdoc html
+
+The regression has 84 hardware sessions and takes approximately 30
+minutes. It needs approximately 3 GB for the session reports. Use
+``--rate 48000`` to run one sample rate, or ``-k`` to select tests.
+The regression requires all of ``XUH_HOST_ADAPTER``, ``XUH_DEVICE_ADAPTER``,
+``XUH_DEVICE_XE`` and ``BEAGLE_SERIAL``. If one is not set, pytest skips
+the hardware sessions and the report shows them as skipped. This is the
+result of a Jenkins build, which has no test bench.
+
+``xmosdoc`` writes the report to ``doc/_build/html``. It reads
+``tests/pytest_result.xml`` and ``tests/pytest_result.inc``, thus run
+pytest first. The report gives the result for each requirement and each
+test specification, and the session of each hardware test case. With
+``XUH_REPORT_URL`` set, each session is a link to its report. To add the
+test report to the catalogue, copy ``doc/_build/html`` to ``test-report``
+in the report directory.

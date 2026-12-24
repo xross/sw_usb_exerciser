@@ -7,3 +7,6 @@ manifest.txt
 __pycache__/
 .pytest_cache/
 reports/
+doc/_build/
+_xmosdoc_output/
+tests/pytest_result.*

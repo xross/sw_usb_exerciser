@@ -314,7 +314,7 @@ def publish(source, root, config, schedule, error=None):
     render(out, summary)
     out.rename(root / name)
     print(f"USB report: {root / name / 'index.html'}")
-    return root / name
+    return summary
 
 
 def render(out, summary):

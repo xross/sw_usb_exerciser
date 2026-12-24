@@ -1,0 +1,33 @@
+# This file relates to internal XMOS infrastructure and should be ignored by external users
+---
+sw_name: sw_usb_exerciser
+project: '{{sw_name}}'
+title: '{{sw_name}}: USB Audio regression test report'
+version: 0.1.0
+
+documentation:
+  exclude_patterns_path: doc/exclude_patterns.inc
+  root_doc: doc/rst/sw_usb_exerciser.rst
+  needs_common_schema_definitions: true
+  # Link text by the type of need linked to: titles in need blocks, IDs in
+  # needtables.
+  needs_link_text:
+    default:
+      blocks: "{title}"
+      tables: "{id}"
+  deterministic_testcase_ids: true
+  # A test-spec can set this field to choose the sample rates of its pytest
+  # tests. tests/pytest.ini lists the same name in testplan_parameters, and
+  # tests/conftest.py reads the values from this enum.
+  testplan_parameters:
+    rate:
+      description: Sample rates in Hz
+      schema: {type: array, items: {type: integer, enum: [44100, 48000, 88200, 96000, 176400, 192000]}}
+  # Session report links can point to a report server on the test PC.
+  linkcheck_ignore_regex: ['http://127\.0\.0\.1.*', 'http://localhost.*']
+  latex_toc_depth: 3
+  latex_secnum_depth: 3
+  pdfs:
+    doc/rst/sw_usb_exerciser.rst:
+      pdf_title: '{{title}}'
+      pdf_filename: '{{sw_name}}_v{{version}}_test_report'

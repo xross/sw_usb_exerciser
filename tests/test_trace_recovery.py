@@ -5,6 +5,8 @@ import pytest
 
 from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule
 
+spec = pytest.mark.testplan
+
 
 def pcm(frame):
     return b"".join(pack("<8I", *((ch << 25) | (n << 8) for ch in range(1, 9)))
@@ -23,6 +25,7 @@ def after_gap(endpoint, recovery=True):
     return stream
 
 
+@spec("S_CHK_BOUND")
 def test_overflow_is_explicit_and_bounded():
     with pytest.raises(AssertionError, match="expected"):
         after_gap("IN", False).record(96, 480, CAPTURE, pcm(492))
@@ -35,6 +38,7 @@ def test_overflow_is_explicit_and_bounded():
         after_gap("IN").record(97, 480, CAPTURE, pcm(480))
 
 
+@spec("S_CHK_BOUND")
 def test_underflow_requires_silence_then_exact_continuation():
     stream = after_gap("OUT")
     stream.record(80, 480, CAPTURE, bytes(192))
@@ -49,7 +53,9 @@ def test_underflow_requires_silence_then_exact_continuation():
 
 
 @pytest.mark.parametrize("name, ep, other, offset", [("IN", CAPTURE, PLAYBACK, 840),
-                                                     ("OUT", PLAYBACK, CAPTURE, 4200)])
+                                                     ("OUT", PLAYBACK, CAPTURE, 4200)],
+                         ids=["IN", "OUT"])
+@spec("S_CHK_SCHED")
 def test_gap_sweep_checks_every_service_and_resume(name, ep, other, offset):
     plan = Schedule("IN:14,FB:42,OUT:70", 0, f"{name}:sweep", 5, recovery=True)
     count = 0
@@ -67,6 +73,7 @@ def test_gap_sweep_checks_every_service_and_resume(name, ep, other, offset):
     assert plan.arguments()[5:7] == [1 if ep == PLAYBACK else 2, 160]
 
 
+@spec("S_CHK_SCHED")
 def test_feedback_sweep_checks_every_poll_and_resume():
     plan = Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20)
     count = 0
@@ -86,6 +93,7 @@ def test_feedback_sweep_checks_every_poll_and_resume():
     assert plan.arguments()[5:7] == [3, 160] and plan.arguments()[9:11] == [129, 0]
 
 
+@spec("S_CHK_BOUND")
 def test_feedback_sweep_is_strict():
     with pytest.raises(AssertionError, match="strict"):
         Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20, recovery=True)
@@ -104,6 +112,7 @@ def test_feedback_sweep_is_strict():
             stream.record(161, 840, CAPTURE, payload)
 
 
+@spec("S_CHK_DIAG")
 def test_diagnostic_records_feedback_around_each_gap():
     from report import GapMeasurements
     stream = {"start": 19}
@@ -126,6 +135,7 @@ def test_diagnostic_records_feedback_around_each_gap():
     assert (later["missed"], later["held"], later["values"]) == (2, 393211, [])
 
 
+@spec("S_CHK_BOUND")
 def test_out_sweep_bounds_silence_for_each_gap():
     plan = Schedule("IN:14,FB:42,OUT:70", 0, "OUT:sweep", 5, recovery=True)
     stream = AudioStream(48000, True, plan)
@@ -142,6 +152,7 @@ def test_out_sweep_bounds_silence_for_each_gap():
         stream.record(199, 840, CAPTURE, bytes(192))
 
 
+@spec("S_CHK_DIAG")
 def test_diagnostic_records_silence_for_each_out_gap():
     from report import GapMeasurements
     stream = {"start": 20}
@@ -162,6 +173,7 @@ def test_diagnostic_records_silence_for_each_out_gap():
     assert second["late"] == 6 and not second["corrupt"] and not second["events"]
 
 
+@spec("S_CHK_DIAG")
 def test_diagnostic_records_backward_step_and_later_gaps():
     from report import GapMeasurements
     stream = {"start": 20}
@@ -183,6 +195,7 @@ def end_of_stream(returned):
     return stream
 
 
+@spec("S_CHK_END")
 def test_only_silence_follows_the_last_playback_frame():
     stream = end_of_stream(6 * (8000 - TAIL) - 6)
     stream.record(7990, 480, CAPTURE, pcm(6 * (8000 - TAIL) - 6))
@@ -192,6 +205,7 @@ def test_only_silence_follows_the_last_playback_frame():
         stream.record(7992, 480, CAPTURE, pcm(0))
 
 
+@spec("S_CHK_END")
 def test_every_playback_frame_must_return():
     stream = end_of_stream(6 * (8000 - TAIL) - 6)
     with pytest.raises(AssertionError, match="expected"):

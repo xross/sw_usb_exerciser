@@ -11,6 +11,7 @@ from zipfile import ZipFile
 
 SESSION = r"\d{8}-\d{6}-[a-f0-9]{6}"
 ASSET = re.compile(rf"/({SESSION})/(index\.html|summary\.json|host\.log|beagle\.tsv\.gz|trace/\d+\.js)")
+REPORT = "test-report"  # Optional copy of the xmosdoc HTML output.
 HOME = """<!doctype html><html lang=en><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1"><title>USB exerciser · Sessions</title>
 <style>
@@ -20,10 +21,10 @@ main{margin:22px 6%;overflow:auto}h1{margin:8px 0;font-size:30px}
 small{letter-spacing:.12em;color:#8aede1}table{width:100%;background:white;border-collapse:collapse}
 input,select{padding:10px;border-radius:7px;border:1px solid #bbcbd6;font:inherit;margin:0 5px 16px 0}
 input{width:min(440px,75%)}th,td{text-align:left;border-bottom:1px solid #dce4ec;padding:14px}
-th{color:#597083;font-size:13px}a{color:#006a82;font-weight:600}tr:hover{background:#e8f6ff}
+th{color:#597083;font-size:13px}a{color:#006a82;font-weight:600}tr:hover{background:#e8f6ff}header a{color:#8aede1}
 .PASS{color:#00745e}.FAIL{color:#b52d0e}b{font-size:13px}td:first-child{white-space:nowrap}
 </style><header><small>USB EXERCISER / UAC2</small><h1>Test sessions</h1>
-Open a session to inspect the stream, timing and individual packets.</header>
+Open a session to inspect the stream, timing and individual packets.@REPORT@</header>
 <main><input type=search id=q placeholder="Filter by firmware, rate, schedule or omission">
 <select id=result aria-label="Result"><option value="">All results</option><option>PASS</option><option>FAIL</option></select>
 <span id=n></span><table><thead><tr><th>Report · UTC</th><th>Result</th><th>Schedule / mode</th>
@@ -43,7 +44,8 @@ q.oninput=result.onchange=filter;filter();
 
 
 def catalogue(root):
-    yield HOME
+    link = f' <a href="/{REPORT}/index.html">Open the regression test report.</a>'
+    yield HOME.replace("@REPORT@", link if (root / REPORT / "index.html").is_file() else "")
     for path in sorted(root.glob("*/summary.json"), reverse=True):
         name = path.parent.name
         if not re.fullmatch(SESSION, name) or path.resolve() != path:
@@ -99,7 +101,8 @@ class Handler(SimpleHTTPRequestHandler):
             self.archive(root / path[1:-4])
             return None
         file = root / path[1:]
-        if not ASSET.fullmatch(path) or file.resolve() != file or not file.is_file():
+        permitted = ASSET.fullmatch(path) or path.startswith(f"/{REPORT}/")
+        if not permitted or file.resolve() != file or not file.is_file():
             self.send_error(404)
             return None
         return super().send_head()

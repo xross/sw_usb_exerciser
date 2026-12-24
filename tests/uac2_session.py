@@ -1,0 +1,115 @@
+"""Run one host enumeration against the device and publish its session report."""
+import os
+from pathlib import Path
+import re
+
+from report import configuration, publish
+from uac2_trace import Schedule, check_trace
+
+BENCH = ("XUH_HOST_ADAPTER", "XUH_DEVICE_ADAPTER", "XUH_DEVICE_XE", "BEAGLE_SERIAL")
+
+# One entry per published session, for the test report.
+history = []
+
+
+def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
+        recovery=0, prime=0, keep_trace=True):
+    """The caller reserves both adapters and supplies the two images."""
+    import Pyxrun  # Requires XTC Tools. The hardware-free tests must not.
+
+    host = os.environ["XUH_HOST_ADAPTER"]
+    device = os.environ["XUH_DEVICE_ADAPTER"]
+    assert 1 <= len(rates) <= 32 and 1 <= seconds <= 600
+    assert set(rates) <= {44100, 48000, 88200, 96000, 176400, 192000}
+    assert order or not (jitter or skip), "Set a schedule for jitter or missed transactions"
+    assert recovery in (0, 1) and (not recovery or (skip and mode == "loopback" and "BEAGLE_SERIAL" in os.environ))
+    assert order or not prime
+    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime) if order else None
+    args = schedule.arguments() if schedule else []
+    timeout = 15 + len(rates) * (seconds + 1)
+    assert host and device and host != device
+    assert mode in ("duplex", "loopback")
+    host_xe = Path(__file__).resolve().parents[1] / "app_xuh_uac2/bin/app_xuh_uac2.xe"
+    device_xe = Path(os.environ["XUH_DEVICE_XE"])
+    assert host_xe.is_file() and device_xe.is_file()
+
+    def run_host():
+        marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {seconds} s each"
+        return Pyxrun.run(host_xe, adapter_id=host, timeout=timeout,
+                          appargs=[seconds, *args, *rates],
+                          log_path=tmp_path / "host.log",
+                          until=marker)
+
+    root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
+    config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe))
+    trace = tmp_path / "beagle.tsv"
+    error = None
+    try:
+        with Pyxrun.Session(device_xe, device, timeout=timeout):
+            if "BEAGLE_SERIAL" not in os.environ:
+                assert run_host(), "Host did not report PASS"
+                return
+            from beagle_capture import capture
+
+            print(f"Beagle trace: {trace}")
+            serial = int(os.environ["BEAGLE_SERIAL"].replace("-", ""))
+            passed = capture(serial, trace, run_host)
+        check_trace(trace, mode, rates, seconds, schedule)
+        assert passed, "Host did not report PASS"
+    except BaseException as exc:
+        error = str(exc) or type(exc).__name__
+        raise
+    finally:
+        summary = publish(tmp_path, root, config, schedule, error)
+        test = os.getenv("PYTEST_CURRENT_TEST", "").split(" (")[0].split("::", 1)[-1]
+        history.append(dict(summary, test=test))
+        if not keep_trace:
+            trace.unlink(missing_ok=True)  # The report keeps a compressed copy.
+
+
+def evidence(sessions, url=None):
+    """reStructuredText for the test report: the run, then one row per session.
+
+    The report includes the text before and after the marker in two places.
+    """
+    marker = "\n.. hardware-sessions\n\n"
+    if not sessions:
+        return ("No hardware session ran in this build. The test cases that require the\n"
+                "test bench are reported as skipped.\n" + marker + "There are no hardware sessions.\n")
+
+    def total(pattern, log):
+        found = re.findall(pattern, log)
+        return f"{sum(map(int, found)):,}" if found else "—"
+
+    def literal(text):
+        return f"``{str(text).replace('`', chr(39)).strip() or 'unknown'}``"
+
+    first = sessions[0]
+    lines = [f":Device firmware: {literal(first['firmware'])}",
+             f":Host firmware: {literal(first['revision'])}",
+             f":XTC Tools: {literal(first['toolchain'])}",
+             f":Sessions: {len(sessions)}, from {first['date']} to {sessions[-1]['date']} (UTC)",
+             "",
+             marker.strip("\n"),
+             "",
+             ".. list-table:: Hardware sessions",
+             "   :header-rows: 1",
+             "   :widths: 34 8 22 12 12 12",
+             "",
+             "   * - Test case",
+             "     - Result",
+             "     - Session report",
+             "     - Frames verified",
+             "     - Frames lost",
+             "     - Silent frames"]
+    for s in sessions:
+        log = s.get("host", "")
+        link = f"`{s['id']} <{url.rstrip('/')}/{s['id']}/index.html>`__" if url else literal(s["id"])
+        lines += [f"   * - ``{s['test']}``",
+                  f"     - {s['result']}",
+                  f"     - {link}",
+                  # The host counts all returned frames. Only a pass shows that they are correct.
+                  f"     - {total(r'Loopback frames (\d+)', log) if s['result'] == 'PASS' else '—'}",
+                  f"     - {total(r'Recovery: (\d+) lost', log)}",
+                  f"     - {total(r'Recovery: \d+ lost frames, (\d+) silent', log)}"]
+    return "\n".join(lines) + "\n"

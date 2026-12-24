@@ -1,3 +1,10 @@
-# Development revision providing the shared build/run APIs and simulator cleanup.
-test_support @ git+ssh://git@github.com/xross-work/test_support.git@3c2ac7a13dbceb2c629de7e5a582218bd67bfa52
+# python_version 3.12.1
+# pip_version 24.*
+#
+# The Jenkins shared library reads the two comments above.
+
 pytest==8.3.5
+PyYAML==6.0.2
+
+# Development revision with the test plan plugin (xmos/test_support #80).
+test_support @ git+ssh://git@github.com/xmos/test_support.git@6a30c68ea70df43b356e3c3d330a48cb315ba4ff

@@ -1,0 +1,74 @@
+"""The hardware regression specified in doc/rst/testplan.rst.
+
+Each test case is one enumeration on the test bench. The test plan selects
+the sample rates. Without the test bench every case is skipped.
+"""
+import pytest
+
+FIXED = "IN:14,FB:42,OUT:70"
+spec = pytest.mark.testplan
+
+
+@spec("S_LOOPBACK")
+def test_loopback(uac2, rate):
+    uac2([rate])
+
+
+@spec("S_SOAK")
+def test_soak(uac2, rate):
+    uac2([rate], seconds=60)
+
+
+@spec("S_RESTART")
+def test_restart(uac2):
+    uac2([44100, 44100, 48000, 48000, 88200, 96000, 176400, 192000, 44100])
+
+
+@pytest.mark.parametrize("order", [
+    pytest.param(FIXED, id="in-first"),
+    pytest.param("OUT:14,FB:42,IN:70", id="out-first"),
+])
+@spec("S_ORDER")
+def test_token_order_and_jitter(uac2, rate, order):
+    uac2([rate], seconds=1, order=order, jitter=4)
+
+
+# Late initial capture is a separate test. Prime the profiles that start late.
+@pytest.mark.parametrize("profile, prime", [
+    pytest.param("extreme", 0, id="extreme", marks=spec("S_EXTREME")),
+    pytest.param("move-in", 0, id="move-in", marks=spec("S_MOVE")),
+    pytest.param("move-out", 0, id="move-out", marks=spec("S_MOVE")),
+    pytest.param("move-fb", 0, id="move-fb", marks=spec("S_MOVE")),
+    pytest.param("random", 80, id="random", marks=spec("S_RANDOM")),
+    pytest.param("sweep", 80, id="sweep", marks=spec("S_POSITION")),
+])
+def test_timing_profile(uac2, rate, profile, prime):
+    uac2([rate], seconds=1, order=profile, prime=prime)
+
+
+@spec("S_LATE_IN")
+def test_late_capture(uac2, rate):
+    uac2([rate], seconds=1, order=FIXED, skip="IN:0:16", recovery=1)
+
+
+@pytest.mark.parametrize("endpoint", [
+    pytest.param("IN", marks=spec("S_IN_GAP")),
+    pytest.param("OUT", marks=spec("S_OUT_GAP")),
+])
+def test_single_gap(uac2, rate, endpoint):
+    uac2([rate], seconds=1, order=FIXED, skip=f"{endpoint}:4000:64", recovery=1)
+
+
+@spec("S_IN_SWEEP")
+def test_in_gap_sweep(uac2, rate):
+    uac2([rate], seconds=5, order=FIXED, skip="IN:sweep", recovery=1)
+
+
+@spec("S_OUT_SWEEP")
+def test_out_gap_sweep(uac2, rate):
+    uac2([rate], seconds=5, order=FIXED, skip="OUT:sweep", recovery=1)
+
+
+@spec("S_FB_SWEEP")
+def test_feedback_gap_sweep(uac2, rate):
+    uac2([rate], seconds=20, order=FIXED, skip="FB:sweep")

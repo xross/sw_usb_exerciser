@@ -1,0 +1,591 @@
+#########
+Test plan
+#########
+
+This plan gives the requirements for the USB Audio device and the tests
+that show compliance. Pytest reads this file: each automated test case names
+the test specification that it executes.
+
+*****
+Terms
+*****
+
+.. list-table::
+   :header-rows: 1
+   :widths: 22 78
+
+   * - Term
+     - Meaning
+   * - Microframe
+     - The 125 µs interval between two high-speed SOF packets. There are 8000
+       microframes in one second.
+   * - Transaction
+     - One isochronous token and its data packet. IN is capture, OUT is
+       playback, feedback is the explicit feedback endpoint. The host
+       normally sends one IN and one OUT transaction in each microframe and
+       one feedback transaction in each 1 ms frame.
+   * - Frame
+     - One sample on each of the eight channels. Not a USB frame, unless
+       the text says so.
+   * - Silent frame
+     - A frame with the value zero on all eight channels.
+   * - Gap
+     - Consecutive transactions on one endpoint that the host does not send.
+   * - Strict check
+     - Each returned sample must be the next sample of the test signal. No
+       discontinuity is permitted.
+
+************
+Requirements
+************
+
+A requirement with the status ``supported`` applies to the device.
+
+Streaming
+=========
+
+.. req:: Bit-exact playback and capture
+   :id: R_STREAM
+   :status: supported
+   :tags: streaming
+
+   While the host sends each transaction in its interval, the device shall
+   play each frame that it receives one time and in sequence, and shall
+   return each frame that it captures one time and in sequence. This applies
+   to all eight channels at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
+
+.. req:: Explicit feedback
+   :id: R_FEEDBACK
+   :status: supported
+   :tags: streaming, feedback
+
+   The device shall report its sample rate on the feedback endpoint as 16.16
+   frames per microframe, within 0.01 frame per microframe of the nominal
+   rate. A host that sends the number of frames that the feedback requests
+   shall not cause the device to lose or to repeat a frame.
+
+.. req:: Stream start
+   :id: R_START
+   :status: supported
+   :tags: streaming, restart
+
+   After the host starts playback and capture, the device shall play the
+   first frame of the first OUT packet. Capture shall contain not more than
+   10 ms of silent frames before the first returned frame.
+
+.. req:: Stream end
+   :id: R_STOP
+   :status: supported
+   :tags: streaming, restart
+
+   When the host stops playback 10 ms before it stops capture, the device
+   shall return each frame that it received. Only silent frames shall follow
+   the last frame.
+
+.. req:: Restart and sample rate change
+   :id: R_RESTART
+   :status: supported
+   :tags: restart
+
+   The device shall meet :need:`R_START` and :need:`R_STOP` for
+   each stream when the host stops and starts the interfaces again without a
+   new enumeration, with the same sample rate or with a new sample rate. No
+   sample of an earlier stream shall appear in a later stream.
+
+Service timing
+==============
+
+.. req:: Transaction position
+   :id: R_TIMING
+   :status: supported
+   :tags: timing
+
+   The device shall meet :need:`R_STREAM` for all positions of the IN,
+   OUT and feedback transactions in the microframe and for all orders of the
+   three. This includes positions and orders that change in each microframe.
+
+Missed service
+==============
+
+.. req:: Missed IN transactions
+   :id: R_IN_GAP
+   :status: supported
+   :tags: recovery, capture
+
+   When the host does not send IN transactions, the device can discard
+   captured frames. The frames that it returns shall be in sequence: the
+   device shall not repeat a frame, shall not return an earlier frame and
+   shall not return invalid data. The loss shall not be more than the frames
+   of the gap plus 32 packets. Capture shall be continuous again not later
+   than 5 ms after the host sends the next IN transaction.
+
+.. req:: Missed OUT transactions
+   :id: R_OUT_GAP
+   :status: supported
+   :tags: recovery, playback
+
+   When the host does not send OUT transactions, the device shall play
+   silent frames while it has no data. It shall not lose, repeat or exchange
+   a frame that it received, and it shall not play an incomplete frame. The
+   silence shall not be more than the frames of the gap plus 32 packets, and
+   shall end not later than 5 ms after the host sends the next OUT
+   transaction. The first frame after the silence shall be the next frame
+   that the host sent.
+
+.. req:: Missed feedback transactions
+   :id: R_FB_GAP
+   :status: supported
+   :tags: recovery, feedback
+
+   When the host does not poll the feedback endpoint for up to 128 ms and
+   uses the last value, the device shall continue to meet
+   :need:`R_STREAM`. No frame shall be lost and no silent frame shall
+   be played.
+
+.. req:: Latency after recovery
+   :id: R_LATENCY
+   :status: supported
+   :tags: recovery, latency
+
+   After the device recovers from a gap, the levels of its playback and
+   capture FIFOs shall return to their levels before the gap. The delay from
+   USB OUT to USB IN shall thus return to its initial value, and repeated
+   gaps shall not cause the delay to drift.
+
+Test bench
+==========
+
+.. req:: Trace checker rejects faults
+   :id: R_CHECKER
+   :status: supported
+   :tags: test-bench
+
+   The trace checker shall fail a capture that contains a transaction in an
+   incorrect microframe, a frame that is lost, repeated, out of sequence or
+   invalid, silence where it is not permitted, loss or silence that is more
+   than the limit, or a playback frame that does not return.
+
+.. req:: Diagnostics for each gap
+   :id: R_REPORT
+   :status: supported
+   :tags: test-bench
+
+   For each gap of a sweep, the session report shall record the frame steps,
+   the invalid frames, the silent frames and, for a feedback sweep, the
+   feedback values around the gap. The record shall continue after the first
+   error.
+
+*******************
+Test specifications
+*******************
+
+A test specification has the status ``implemented`` when it has an
+automated test, and ``planned`` when it does not. A specification can set
+the ``rate`` field to select the sample rates of its test cases. Without
+this field, the test runs one time at each of the six rates. The table
+under `Test specification parameters`_ lists the specifications that set it.
+
+Unless a specification gives a different procedure, each test case does
+these steps:
+
+#. Load the device and the host. Enumerate the device one time.
+#. Set the clock to the sample rate and read it back.
+#. Start capture, then playback, and send the test signal for the given time.
+#. Stop playback 10 ms before capture. Set the two interfaces to alternate
+   setting 0.
+
+The common pass criteria for each stream are:
+
+* The host gets 8000 IN transactions and 1000 feedback transactions for
+  each second, and sends 8000 OUT transactions for each second, less the
+  specified gap and the last 10 ms of playback. There are no transfer
+  errors and no other gaps.
+* Each packet contains a permitted number of complete frames, and the total
+  in each direction is within 80 frames for each second of the nominal
+  number.
+* Each feedback value is within 0.01 frame per microframe of nominal.
+* The returned samples pass the strict check, after not more than 10 ms of
+  silent frames at the start. The first returned frame is frame 0.
+* Each playback frame returns. Only silent frames follow the last one.
+* The trace checker gets the same result from the analyser capture, and
+  finds each token in its microframe.
+
+Streaming tests
+===============
+
+.. test-spec:: Loopback at each sample rate
+   :id: S_LOOPBACK
+   :status: implemented
+   :tags: streaming
+   :specifies: R_STREAM, R_FEEDBACK, R_START, R_STOP
+
+   One stream of 2 s with the normal host scheduler. Each sample rate has
+   its own enumeration.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Sustained loopback at a fractional rate
+   :id: S_SOAK
+   :status: implemented
+   :tags: streaming
+   :specifies: R_STREAM, R_FEEDBACK
+   :rate: 44100
+
+   One stream of 60 s at 44.1 kHz. The packets alternate between five and
+   six frames, and the 17-bit frame counter wraps 20 times.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Restarts and sample rate changes
+   :id: S_RESTART
+   :status: implemented
+   :tags: restart
+   :specifies: R_RESTART, R_START, R_STOP
+
+   Nine streams of 2 s in one enumeration, in this sequence: 44.1, 44.1, 48,
+   48, 88.2, 96, 176.4, 192 and 44.1 kHz. Between two streams the host stops
+   the two interfaces. A repeated rate restarts without a clock write. A new
+   rate changes the clock while the two interfaces are idle.
+
+   Pass criteria: the common criteria for each of the nine streams. Each
+   stream starts at frame 0 and contains no sample of an earlier stream.
+
+Service timing tests
+====================
+
+Each test in this section is one stream of 1 s with strict checks. The
+trace checker measures the offset of each token from SOF.
+
+.. test-spec:: Token order with jitter
+   :id: S_ORDER
+   :status: implemented
+   :tags: timing
+   :specifies: R_TIMING
+
+   Two schedules with fixed offsets from SOF:
+
+   * IN at 14 µs, feedback at 42 µs, OUT at 70 µs;
+   * OUT at 14 µs, feedback at 42 µs, IN at 70 µs.
+
+   The host moves the three tokens together by 4 µs, early or late. The
+   direction alternates in each microframe and changes phase after each
+   eight microframes, thus feedback gets the two extremes.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Alternating extreme positions
+   :id: S_EXTREME
+   :status: implemented
+   :tags: timing
+   :specifies: R_TIMING
+
+   IN and OUT exchange positions between 8 µs and 90 µs in each microframe.
+   The service interval of each direction thus alternates between
+   approximately 43 µs and 207 µs. Feedback stays at 49 µs.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: One endpoint moves
+   :id: S_MOVE
+   :status: implemented
+   :tags: timing
+   :specifies: R_TIMING
+
+   Three schedules. In each, only one endpoint changes position:
+
+   * IN alternates between 8 µs and 90 µs. OUT stays at 49 µs.
+   * OUT alternates between 8 µs and 90 µs. IN stays at 49 µs.
+   * Feedback alternates between 8 µs and 112 µs on successive USB frames.
+     IN stays at 35 µs and OUT at 75 µs.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Random order and position
+   :id: S_RANDOM
+   :status: implemented
+   :tags: timing
+   :specifies: R_TIMING
+
+   In each microframe a repeatable sequence (seed 1) selects the order of
+   the three endpoints and an offset in the ranges 8 to 20 µs, 44 to 56 µs
+   and 80 to 92 µs. The first 10 ms use fixed positions, because a late
+   first IN transaction is a different test (:need:`S_LATE_IN`).
+
+   Pass criteria: the common criteria, which include the first 10 ms.
+
+.. test-spec:: Position sweep
+   :id: S_POSITION
+   :status: implemented
+   :tags: timing
+   :specifies: R_TIMING
+
+   Each endpoint moves 1 µs later in each microframe, from 8 µs to 94 µs,
+   then starts again. The three endpoints are 29 µs apart, thus the order
+   changes when one of them wraps. The first 10 ms use fixed positions.
+
+   Pass criteria: the common criteria, which include the first 10 ms.
+
+Missed service tests
+====================
+
+Each test in this section uses fixed positions: IN at 14 µs, feedback at
+42 µs and OUT at 70 µs. A test that omits IN or OUT transactions permits one
+type of discontinuity, from the start of the gap until 5 ms (40 microframes)
+after the host sends the next transaction on that endpoint. Outside this
+window the checks are strict.
+
+.. test-spec:: Late first IN transaction
+   :id: S_LATE_IN
+   :status: implemented
+   :tags: recovery, capture
+   :specifies: R_IN_GAP
+
+   One stream of 1 s. The host does not send the first 16 IN transactions
+   (2 ms) of the stream. Playback and feedback start normally.
+
+   Pass criteria: the common criteria, with these changes. The frame number
+   can step forward in the window, by not more than the frames of 48
+   packets in total. A step backward, a repeated frame or invalid data is a
+   failure.
+
+.. test-spec:: One gap of 64 IN transactions
+   :id: S_IN_GAP
+   :status: implemented
+   :tags: recovery, capture
+   :specifies: R_IN_GAP
+   :rate: 48000, 192000
+
+   One stream of 1 s. After 0.5 s the host does not send 64 consecutive IN
+   transactions (8 ms). The FIFOs are at their normal levels before the gap.
+
+   Pass criteria: as :need:`S_LATE_IN`, with a limit of the
+   frames of 96 packets.
+
+.. test-spec:: One gap of 64 OUT transactions
+   :id: S_OUT_GAP
+   :status: implemented
+   :tags: recovery, playback
+   :specifies: R_OUT_GAP
+   :rate: 48000, 192000
+
+   One stream of 1 s. After 0.5 s the host does not send 64 consecutive OUT
+   transactions (8 ms). The host continues with the next frame of the test
+   signal when it sends OUT again.
+
+   Pass criteria: the common criteria, with these changes. Silent frames are
+   permitted in the window, not more than the frames of 96 packets. The
+   first frame after the silence is the next frame that the host sent. A
+   frame step, forward or backward, is a failure.
+
+.. test-spec:: Sweep of 1 to 128 missed IN transactions
+   :id: S_IN_SWEEP
+   :status: implemented
+   :tags: recovery, capture, sweep
+   :specifies: R_IN_GAP
+
+   One stream of 5 s with 128 gaps. Gap N starts at microframe
+   ``160 + 300 * (N - 1)`` and omits N IN transactions, for N = 1 to 128
+   (125 µs to 16 ms). The gaps start 37.5 ms apart. The stream does not
+   restart between gaps, thus the FIFO levels at one gap can depend on the
+   gaps before it.
+
+   Pass criteria: as :need:`S_LATE_IN` for each gap, with a limit
+   of the frames of N + 32 packets. The host gets 31744 IN transactions.
+
+.. test-spec:: Sweep of 1 to 128 missed OUT transactions
+   :id: S_OUT_SWEEP
+   :status: implemented
+   :tags: recovery, playback, sweep
+   :specifies: R_OUT_GAP
+
+   One stream of 5 s with 128 gaps at the positions of
+   :need:`S_IN_SWEEP`. Gap N omits N OUT transactions.
+
+   Pass criteria: as :need:`S_OUT_GAP` for each gap, with a limit of
+   the frames of N + 32 packets. The host sends 31664 OUT transactions. A
+   short gap can cause no silence, because the playback FIFO contains
+   sufficient frames.
+
+.. test-spec:: Sweep of 1 to 128 missed feedback transactions
+   :id: S_FB_SWEEP
+   :status: implemented
+   :tags: recovery, feedback, sweep
+   :specifies: R_FB_GAP
+
+   One stream of 20 s with 128 gaps. Gap N starts at microframe
+   ``160 + 1200 * (N - 1)`` and omits N feedback transactions, for N = 1 to
+   128 (1 ms to 128 ms). The gaps start 150 ms apart. During a gap the host
+   uses the last feedback value. IN and OUT continue.
+
+   Pass criteria: the common criteria. No discontinuity is permitted. The
+   host gets 11744 feedback transactions. The session report shows the
+   feedback value before each gap and the two values after it.
+
+Planned tests
+=============
+
+These specifications have no automated test at this time.
+
+.. test-spec:: FIFO levels return after recovery
+   :id: S_LATENCY
+   :status: planned
+   :tags: recovery, latency
+   :specifies: R_LATENCY
+
+   Measure the delay from USB OUT to USB IN in the steady state. Cause one
+   IN gap or one OUT gap, wait for recovery, then measure the delay again.
+   Repeat to find drift. Do this for IN and OUT at each sample rate.
+
+   Pass criteria: the delay returns to its initial value within a specified
+   tolerance, and does not drift after repeated gaps.
+
+   The sweeps show that the FIFO levels change between gaps: the silence of
+   one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
+   This test is thus expected to fail with the current ``lib_xua``.
+
+.. test-spec:: IN and OUT gaps at the same time
+   :id: S_BOTH_GAPS
+   :status: planned
+   :tags: recovery
+   :specifies: R_IN_GAP, R_OUT_GAP
+
+   Omit IN and OUT transactions in gaps that overlap, with different
+   lengths and different relative positions.
+
+   Pass criteria: the criteria of :need:`S_IN_GAP` and
+   :need:`S_OUT_GAP`, each for its direction.
+
+.. test-spec:: Restart after recovery
+   :id: S_AFTER_GAP
+   :status: planned
+   :tags: recovery, restart
+   :specifies: R_RESTART
+
+   Stop the stream during a gap and immediately after recovery, then start
+   a new stream.
+
+   Pass criteria: the new stream meets the common criteria.
+
+.. test-spec:: Independent start and stop of playback and capture
+   :id: S_SPLIT
+   :status: planned
+   :tags: restart
+   :specifies: R_RESTART
+
+   Start and stop the playback interface and the capture interface
+   independently, in the two orders and with different delays between them.
+
+   Pass criteria: each direction meets the common criteria while it is
+   active.
+
+.. test-spec:: Repeated restarts
+   :id: S_CYCLING
+   :status: planned
+   :tags: restart
+   :specifies: R_RESTART
+
+   Some hundreds of short streams in one enumeration, with repeated sample
+   rate changes.
+
+   Pass criteria: the common criteria for each stream.
+
+Test bench qualification
+========================
+
+These tests give the trace checker a constructed input with a known fault.
+They do not use hardware.
+
+.. test-spec:: Checker finds a transaction in an incorrect microframe
+   :id: S_CHK_SCHED
+   :status: implemented
+   :tags: test-bench
+   :specifies: R_CHECKER
+
+   For each of the three sweeps, give the schedule check each service
+   interval of the stream. The check must accept each transaction that the
+   host sends and must reject a transaction in each omitted interval. The
+   number of omitted transactions must be 8256.
+
+.. test-spec:: Checker limits the permitted discontinuity
+   :id: S_CHK_BOUND
+   :status: implemented
+   :tags: test-bench
+   :specifies: R_CHECKER
+
+   The checker must reject a frame step without recovery mode, a repeated
+   frame after an IN gap, a frame step after an OUT gap, silence that is
+   later than 5 ms after the gap, silence that is more than the limit, and
+   silence or a frame step during a feedback sweep.
+
+.. test-spec:: Checker requires each playback frame to return
+   :id: S_CHK_END
+   :status: implemented
+   :tags: test-bench
+   :specifies: R_CHECKER
+
+   After the last playback frame the checker must accept silent frames
+   only. It must fail a stream in which the last frames do not return.
+
+.. test-spec:: Report records each gap
+   :id: S_CHK_DIAG
+   :status: implemented
+   :tags: test-bench
+   :specifies: R_REPORT
+
+   The sweep diagnostics must record silent frames and their microframes
+   for an OUT gap, forward and backward frame steps for an IN gap, and the
+   feedback values around a feedback gap. They must continue with the gaps
+   that follow an error.
+
+***********
+Not covered
+***********
+
+This plan does not test:
+
+* full-speed operation and USB Audio Class 1.0;
+* high-bandwidth isochronous endpoints (more than one transaction for each
+  microframe);
+* other channel counts, sample formats and device configurations;
+* implicit feedback and synchronous mode;
+* analogue performance and channel mapping at the connectors;
+* suspend, resume, reset and disconnection during a stream;
+* a token that arrives while the device changes the buffer of an endpoint.
+  The sweeps do not put a token at this instant on purpose.
+
+************************
+Requirement traceability
+************************
+
+.. needtable::
+   :types: req
+   :columns: id, title, status, specifies_back as "Specified by"
+   :sort: lineno
+   :colwidths: 22, 33, 15, 30
+   :style: table
+
+*************************
+Test specification status
+*************************
+
+.. needtable::
+   :types: test-spec
+   :columns: id, title, status, verifies_back as "Automated tests"
+   :sort: lineno
+   :colwidths: 22, 33, 15, 30
+   :style: table
+
+*****************************
+Test specification parameters
+*****************************
+
+The specifications that select sample rates. Each other specification runs
+at all six rates, if its test has a rate.
+
+.. needtable::
+   :types: test-spec
+   :filter: rate
+   :columns: id, title, rate
+   :sort: lineno
+   :colwidths: 22, 48, 30
+   :style: table
