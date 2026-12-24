@@ -69,11 +69,17 @@ function chart(series,key,unit){
 const results=(s.host||'').split(/^Stream \d+:/m).slice(1);
 function sweepTable(cases,ep){
  if(!cases)return '';
- const out=ep==='OUT',failed=cases.filter(c=>c.backward||c.corrupt||c.late||(out&&c.lost));
+ const out=ep==='OUT',fb=ep==='FB',hz=v=>v==null?'—':(v*8000/65536).toFixed(3);
+ const failed=cases.filter(c=>c.backward||c.corrupt||(fb?c.lost:c.late||(out&&c.lost)));
+ const steps=c=>`<td>${c.events.map(([t,d])=>jump(t,d>0?'+'+d:d)).join(' ')}</td>`;
+ if(fb)return `<details><summary>FB sweep · ${cases.length} gaps · ${failed.length} with frame steps or invalid data</summary>
+ <small>The host keeps the last feedback value while it omits the polls. No frame step and no silence is permitted. Diagnostics continue after the first error.</small>
+ <table><tr><th>Missed polls</th><th>Gap start</th><th>Held (Hz)</th><th>Next two values (Hz)</th><th>Change (Hz)</th><th>Forward</th><th>Backward</th><th>Invalid</th><th>Frame steps</th></tr>
+ ${cases.map(c=>`<tr class="${failed.includes(c)?'bad':''}"><td>${c.missed}</td><td>${jump(c.tick,c.tick)}</td><td>${hz(c.held)}</td><td>${c.values.map(([t,v])=>jump(t,hz(v))).join(' ')}</td><td>${c.values.length&&c.held!=null?((c.values[0][1]-c.held)*8000/65536).toFixed(3):'—'}</td><td>${c.lost}</td><td>${c.backward}</td><td>${c.corrupt}</td>${steps(c)}</tr>`).join('')}</table></details>`;
  return `<details><summary>${ep} sweep · ${cases.length} gaps · ${failed.length} with ${out?'frame steps':'backward steps'}, invalid data or late recovery</summary>
  <small>Diagnostics continue after the first error. Forward and backward steps are frame counts, not net sample loss. ${out?'After missed OUT transactions only complete silent frames are permitted. ':''}Select a step to inspect it.</small>
  <table><tr><th>Missed ${out?'OUT':'polls'}</th><th>First IN</th><th>Forward</th><th>Backward</th><th>Invalid</th><th>Late</th>${out?'<th>Silent frames</th><th>Silence</th>':''}<th>Frame steps</th></tr>
- ${cases.map(c=>`<tr class="${failed.includes(c)?'bad':''}"><td>${c.missed}</td><td>${jump(c.tick,c.tick)}</td><td>${c.lost}</td><td>${c.backward}</td><td>${c.corrupt}</td><td>${c.late}</td>${out?`<td>${c.silent}</td><td>${c.mute?`${jump(c.mute[0],c.mute[0])} – ${jump(c.mute[1],c.mute[1])}`:''}</td>`:''}<td>${c.events.map(([t,d])=>jump(t,d>0?'+'+d:d)).join(' ')}</td></tr>`).join('')}</table></details>`;
+ ${cases.map(c=>`<tr class="${failed.includes(c)?'bad':''}"><td>${c.missed}</td><td>${jump(c.tick,c.tick)}</td><td>${c.lost}</td><td>${c.backward}</td><td>${c.corrupt}</td><td>${c.late}</td>${out?`<td>${c.silent}</td><td>${c.mute?`${jump(c.mute[0],c.mute[0])} – ${jump(c.mute[1],c.mute[1])}`:''}</td>`:''}${steps(c)}</tr>`).join('')}</table></details>`;
 }
 $('streams').innerHTML=s.streams.map((stream,i)=>{
  const {rate,endpoints,start,end,series,gaps}=stream;

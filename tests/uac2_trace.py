@@ -33,6 +33,7 @@ class Schedule:
         self.count = 0
         self.recovery = recovery
         self.at = 0
+        self.seconds = seconds
         for item in order.split(","):
             name, us = item.split(":")
             ep = self.endpoints[name.strip().upper()]
@@ -43,14 +44,22 @@ class Schedule:
         assert 0 <= jitter and 8 <= times[0] - jitter
         assert all(t + jitter <= (112 if ep == FEEDBACK else 96) for ep, t in self.offsets.items())
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
-        self.sweep = skip in ("IN:sweep", "OUT:sweep")
+        self.sweep = skip in ("IN:sweep", "OUT:sweep", "FB:sweep")
         if self.sweep:
-            assert seconds == 5 and recovery, "A sweep requires five seconds and recovery checking"
             self.skip, self.at, self.count = self.endpoints[skip[:-6]], 160, 129
-            self.gaps = {160 + 300 * i: i + 1 for i in range(128)}
+            if self.skip == FEEDBACK:
+                # 1 to 128 ms without feedback. The audio must not change.
+                assert seconds == 20 and not recovery, (
+                    "A feedback sweep requires twenty seconds and strict checking")
+                self.window_length = 1200
+            else:
+                assert seconds == 5 and recovery, "A sweep requires five seconds and recovery checking"
+                self.window_length = 300
+            # Gap lengths in transactions, by microframe index.
+            self.gaps = {160 + self.window_length * i: i + 1 for i in range(128)}
             # Transaction counts immediately before each gap, excluding all
             # prior omissions. Independent of the host's running target tick.
-            self.before = [at - i * (i + 1) // 2 for i, at in enumerate(self.gaps)]
+            self.before = [at // PERIOD[self.skip] - i * (i + 1) // 2 for i, at in enumerate(self.gaps)]
         elif skip:
             name, tick, *length = skip.split(":")
             assert len(length) <= 1
@@ -72,7 +81,7 @@ class Schedule:
 
     def window(self, index):
         if self.sweep:
-            at = self.at + ((index - self.at) // 300) * 300
+            at = self.at + ((index - self.at) // self.window_length) * self.window_length
             return at, self.gaps.get(at, 0)
         return self.at, self.count
 
@@ -116,7 +125,7 @@ class Schedule:
         due = count * PERIOD[ep]
         if self.sweep and ep == self.skip:
             n = bisect_right(self.before, count)
-            due += n * (n + 1) // 2
+            due += n * (n + 1) // 2 * PERIOD[ep]
         elif ep == self.skip and due >= self.at:
             due += self.count * PERIOD[ep]
         due += -start % PERIOD[ep]

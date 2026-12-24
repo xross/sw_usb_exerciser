@@ -231,6 +231,19 @@ and then requires the next playback frame. A forward or backward step
 fails the test. The report lists the silent frames for each gap and
 links to the first and last one.
 
+``FB:sweep`` omits N feedback polls (1 to 128 ms). It requires a
+20-second stream and does not use recovery checks. Gap N starts at
+microframe ``160 + 1200 * (N - 1)``. This gives 160000 IN, 159920 OUT and
+11744 feedback transactions. The host uses the last feedback value during
+each gap. All checks stay strict: silence or a frame step fails the test.
+The report lists the feedback value before each gap and the two values
+after it. Allow approximately 1 GB for the capture at 192000 Hz::
+
+    unset XUH_AUDIO_RECOVERY
+    export XUH_AUDIO_MODE=loopback XUH_AUDIO_SECONDS=20
+    export XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70 XUH_AUDIO_SKIP=FB:sweep
+    XUH_AUDIO_RATES=48000 python -m pytest -vs tests/test_uac2.py
+
 What the test checks
 ====================
 

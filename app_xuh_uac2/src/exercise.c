@@ -24,8 +24,10 @@ enum { PLAYBACK = 1, CAPTURE, FEEDBACK };
 enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
 /* Keep the stream running. Each 300-microframe window contains one
  * omission of 1..128 consecutive IN or OUT transactions, starting at
- * index 160. */
+ * index 160. A feedback sweep omits 1..128 polls (1..128 ms) and uses
+ * 1200-microframe windows. */
 enum { GAP_SWEEP = 129, GAP_PERIOD = 300, GAP_START = 160, GAP_TOTAL = 128 * 129 / 2 };
+enum { FB_GAP_PERIOD = 1200, FB_SWEEP_SECONDS = 20, SWEEP_SECONDS = 5 };
 static struct {
     unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime;
 } plan;
@@ -77,15 +79,17 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
                                     : XUH_SubmitIn(ep, (uint8_t *)data);
 
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
-    unsigned index = s->count * period;
-    if (endpoint == plan.skip && plan.count == GAP_SWEEP) {
-        index = s->count ? s->target - plan.start + 1 : 0;
-        if (index % GAP_PERIOD == GAP_START && index / GAP_PERIOD < 128)
-            index += index / GAP_PERIOD + 1;
-    } else if (index >= plan.at) index += period * omitted(endpoint);
     /* The data endpoints start on the next SOF. Only feedback has to wait
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
-    if (endpoint == FEEDBACK) index += -plan.start & (FB_PERIOD - 1u);
+    unsigned align = endpoint == FEEDBACK ? -plan.start & (FB_PERIOD - 1u) : 0;
+    unsigned index = s->count * period;
+    if (endpoint == plan.skip && plan.count == GAP_SWEEP) {
+        unsigned window = endpoint == FEEDBACK ? FB_GAP_PERIOD : GAP_PERIOD;
+        index = s->count ? s->target - plan.start - align + period : 0;
+        if (index % window == GAP_START && index / window < 128)
+            index += period * (index / window + 1);
+    } else if (index >= plan.at) index += period * omitted(endpoint);
+    index += align;
     s->target = plan.start + index;
     unsigned us = position(endpoint, index);
     return XUH_SubmitIsoAt(ep, (uint8_t *)data, length, s->target, us * 100);
@@ -318,7 +322,7 @@ static int stream(const Audio *audio, unsigned seconds)
                 } else {
                     received += (unsigned)n / FRAME_BYTES;
 #ifdef UAC2_LOOPBACK
-                    if (plan.count == GAP_SWEEP && gap_length < 128 &&
+                    if (plan.recover && plan.count == GAP_SWEEP && gap_length < 128 &&
                             in.last - plan.start >= gap_index + GAP_PERIOD) {
                         gap_index += GAP_PERIOD;
                         ++gap_length;
@@ -407,8 +411,10 @@ void exercise(chanend c_out[2], chanend c_in[3])
         int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
                     (plan.prime == 0 || plan.prime == 80) &&
                     (!plan.profile || !plan.jitter) && plan.jitter <= 40 && plan.skip <= FEEDBACK &&
-                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.skip != FEEDBACK &&
-                     plan.recover && seconds == 5 && plan.at == GAP_START)) &&
+                    /* Feedback omission must not disturb the audio at all. */
+                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.at == GAP_START &&
+                     (plan.skip == FEEDBACK ? !plan.recover && seconds == FB_SWEEP_SECONDS
+                                            : plan.recover && seconds == SWEEP_SECONDS))) &&
                     !!plan.count == !!plan.skip && plan.recover <= 1 &&
                     (!plan.recover || plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
                     (plan.at >= 80 || (!plan.at && (!plan.skip || plan.skip == CAPTURE))) &&

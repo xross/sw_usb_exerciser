@@ -83,6 +83,8 @@ class GapMeasurements:
         self.expected = None
         self.case = None
         self.out = schedule.skip == PLAYBACK
+        self.feedback = schedule.skip == FEEDBACK
+        self.held = None
         stream["sweep"] = []
         stream["sweepEndpoint"] = LABEL[schedule.skip]
 
@@ -91,13 +93,16 @@ class GapMeasurements:
         at, length = self.schedule.window(index)
         if length and (not self.case or self.case["missed"] != length):
             self.case = dict(missed=length, tick=tick, lost=0, backward=0, corrupt=0, late=0, silent=0, events=[])
+            if self.feedback:
+                # The value the host uses during the gap, then the first two after it.
+                self.case.update(held=self.held, values=[])
             self.stream["sweep"].append(self.case)
         if len(data) % 32 or not data:
             if self.case:
                 self.case["corrupt"] += 1
             return
         for words in iter_unpack("<8I", data):
-            if not any(words) and index >= 5 * 8000 - TAIL:
+            if not any(words) and index >= self.schedule.seconds * 8000 - TAIL:
                 continue  # Playback has stopped. The strict check covers the end of the stream.
             if not any(words) and (self.expected is None or self.out):
                 # Startup silence, or underflow after missed OUT transactions.
@@ -122,6 +127,11 @@ class GapMeasurements:
                     if len(self.case["events"]) < 12:
                         self.case["events"].append([tick, delta])
             self.expected = (frame + 1) & 0x1ffff
+
+    def poll(self, tick, value):
+        if self.case and len(self.case["values"]) < 2:
+            self.case["values"].append([tick, value])
+        self.held = value
 
 
 def index_trace(trace, out, summary, schedule):
@@ -238,6 +248,8 @@ def index_trace(trace, out, summary, schedule):
                     last[ep] = tick, start
                     if ep == CAPTURE and measurement:
                         measurement.observe(tick, data)
+                    elif ep == FEEDBACK and measurement and measurement.feedback and len(data) == 4:
+                        measurement.poll(tick, int.from_bytes(data, "little"))
                     if len(group) != 2 or group[1][1] != DATA0:
                         flag = "Missing or invalid DATA0"
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)

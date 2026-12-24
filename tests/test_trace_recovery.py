@@ -3,7 +3,7 @@ from struct import pack
 
 import pytest
 
-from uac2_trace import AudioStream, CAPTURE, PLAYBACK, TAIL, Schedule
+from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule
 
 
 def pcm(frame):
@@ -65,6 +65,65 @@ def test_gap_sweep_checks_every_service_and_resume(name, ep, other, offset):
     assert not plan.omitted(other)
     plan.check(other, 39999, 19, 19 + 39999, 5040 - offset)
     assert plan.arguments()[5:7] == [1 if ep == PLAYBACK else 2, 160]
+
+
+def test_feedback_sweep_checks_every_poll_and_resume():
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20)
+    count = 0
+    # A stream that starts at microframe 19 has its first poll at 24.
+    for index in range(0, 160000, 8):
+        window, phase = divmod(index, 1200)
+        if window < 128 and 160 <= phase < 160 + 8 * (window + 1):
+            with pytest.raises(AssertionError, match="expected microframe"):
+                plan.check(FEEDBACK, count, 19, 24 + index, 2520)
+            continue
+        plan.check(FEEDBACK, count, 19, 24 + index, 2520)
+        count += 1
+    assert 20000 - count == plan.omitted(FEEDBACK) == 8256
+    assert not plan.omitted(CAPTURE) and not plan.omitted(PLAYBACK)
+    plan.check(CAPTURE, 159999, 19, 19 + 159999, 840)
+    assert plan.planned(FEEDBACK, 19, 24 + 160 + 1200 * 127, 128)
+    assert plan.arguments()[5:7] == [3, 160] and plan.arguments()[9:11] == [129, 0]
+
+
+def test_feedback_sweep_is_strict():
+    with pytest.raises(AssertionError, match="strict"):
+        Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20, recovery=True)
+    with pytest.raises(AssertionError, match="twenty seconds"):
+        Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 5)
+    # No silence or frame step is permitted during or after a feedback gap.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20)
+    for payload in (bytes(192), pcm(972), pcm(960)):
+        stream = AudioStream(48000, True, plan)
+        stream.start = 0
+        stream.count[CAPTURE] = 160
+        stream.frames[CAPTURE] = 960
+        stream.frames[PLAYBACK] = 1020
+        stream.record(160, 840, CAPTURE, pcm(960))
+        with pytest.raises(AssertionError, match="expected"):
+            stream.record(161, 840, CAPTURE, payload)
+
+
+def test_diagnostic_records_feedback_around_each_gap():
+    from report import GapMeasurements
+    stream = {"start": 19}
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20)
+    observer = GapMeasurements(stream, plan)
+    observer.poll(19 + 157, 393216)
+    observer.observe(19 + 160, pcm(0))
+    observer.observe(19 + 161, pcm(6))
+    observer.poll(19 + 173, 393220)
+    observer.poll(19 + 181, 393210)
+    observer.poll(19 + 189, 393211)
+    observer.observe(19 + 200, bytes(192))  # Silence is invalid here.
+    observer.observe(19 + 201, pcm(18))
+    observer.observe(19 + 1360, pcm(24))
+    case, later = stream["sweep"]
+    assert stream["sweepEndpoint"] == "FB"
+    assert (case["missed"], case["tick"], case["held"]) == (1, 179, 393216)
+    assert case["values"] == [[192, 393220], [200, 393210]]
+    assert (case["corrupt"], case["lost"], case["events"]) == (6, 6, [[220, 6]])
+    assert (later["missed"], later["held"], later["values"]) == (2, 393211, [])
 
 
 def test_out_sweep_bounds_silence_for_each_gap():
