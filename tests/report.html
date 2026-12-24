@@ -67,13 +67,21 @@ function chart(series,key,unit){
  return `<path data-tick="${t}" d="M${x} ${y(b)-1}V${y(a)+1}" stroke="${colors[key.split(' ')[0]]}" stroke-width="1.6"><title>µframe ${t}: ${a.toFixed(3)}–${b.toFixed(3)} ${unit}</title></path>`}).join('')}</svg></div>`;
 }
 const results=(s.host||'').split(/^Stream \d+:/m).slice(1);
+function sweepTable(cases){
+ if(!cases)return '';
+ const failed=cases.filter(c=>c.backward||c.corrupt||c.late);
+ return `<details><summary>IN sweep · ${cases.length} gaps · ${failed.length} with backward steps, invalid data or late recovery</summary>
+ <small>Diagnostics continue after the first error. Forward and backward steps are frame counts, not net sample loss. Select a step to inspect it.</small>
+ <table><tr><th>Missed polls</th><th>First IN</th><th>Forward</th><th>Backward</th><th>Invalid</th><th>Late</th><th>Frame steps</th></tr>
+ ${cases.map(c=>`<tr class="${failed.includes(c)?'bad':''}"><td>${c.missed}</td><td>${jump(c.tick,c.tick)}</td><td>${c.lost}</td><td>${c.backward}</td><td>${c.corrupt}</td><td>${c.late}</td><td>${c.events.map(([t,d])=>jump(t,d>0?'+'+d:d)).join(' ')}</td></tr>`).join('')}</table></details>`;
+}
 $('streams').innerHTML=s.streams.map((stream,i)=>{
  const {rate,endpoints,start,end,series,gaps}=stream;
  const stats=(results[i]||'').split('\n').filter(line=>/Loopback|Recovery|mismatch|invalid IN/.test(line));
  return `<section><div class="bar"><h2>${i+1} / ${rate.toLocaleString()} Hz</h2><span class="spacer"></span>${jump(start,`µframes ${start}–${end}`)}</div>
  <table><tr><th>EP</th><th>Transactions</th><th>SOF offset (µs)</th><th>Interval (µs)</th><th>Payload B × count</th></tr>
  ${Object.entries(endpoints).map(([name,d])=>`<tr><td class="${name}"><b>${name}</b></td><td>${d.count.toLocaleString()}</td><td>${us(d.low)} – ${us(d.high)}</td><td>${us(d.shortest)} – ${us(d.longest)}</td><td>${Object.entries(d.sizes).map(([k,v])=>`${k} × ${v}`).join(' · ')}</td></tr>`).join('')}</table>
- ${gaps.slice(0,10).map(([t,x])=>jump(t,x)).join(' ')}
+ ${stream.sweep?sweepTable(stream.sweep):gaps.slice(0,10).map(([t,x])=>jump(t,x)).join(' ')}
  <div>${stats.map(esc).join('<br>')}</div>
  <div class="charts">${['IN','OUT','FB'].map(k=>chart(series,k,k==='FB'?'Hz':'B')).join('')}${['IN','OUT','FB'].map(k=>chart(series,k+' offset','µs')).join('')}</div>
  <small>Range per time bin · select a bar to open its microframe</small></section>`}).join('');

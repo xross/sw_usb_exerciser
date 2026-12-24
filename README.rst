@@ -200,6 +200,28 @@ and USB service throughout. It reports observed loss and silence; it
 does not infer an internal FIFO state from USB packets alone. Unset all
 ``XUH_AUDIO_*`` options except mode, rates and duration for a normal run.
 
+Sweep all 128 IN gap lengths
+----------------------------
+
+Use ``IN:sweep`` with recovery checks and a five-second stream. For
+example, to collect a separate report for each rate even if one fails::
+
+    export XUH_AUDIO_MODE=loopback XUH_AUDIO_SECONDS=5
+    export XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
+    export XUH_AUDIO_SKIP=IN:sweep XUH_AUDIO_RECOVERY=1
+    failed=0
+    for rate in 44100 48000 88200 96000 176400 192000; do
+        XUH_AUDIO_RATES=$rate python -m pytest -vs tests/test_uac2.py || failed=1
+    done
+    test "$failed" = 0
+
+Gap N starts at microframe ``160 + 300 * (N - 1)`` and omits N IN polls.
+This gives 31744 IN, 40000 OUT and 5000 feedback transactions. There is
+no restart between gaps. FIFO occupancy can depend on earlier gaps. Use
+``IN:4000:N`` for a separate test of a single gap. The report lists each
+gap and links to forward and backward frame steps. The diagnostic scan
+continues after the first error. A backward step always fails the test.
+
 What the test checks
 ====================
 

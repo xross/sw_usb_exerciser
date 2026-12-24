@@ -20,12 +20,16 @@ typedef struct {
  * endpoint can prepare its next service independently of the other two. */
 enum { PLAYBACK = 1, CAPTURE, FEEDBACK };
 enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
+/* Keep the stream running. Each 300-microframe window contains one
+ * omission of 1..128 consecutive polls, starting at index 160. */
+enum { GAP_SWEEP = 129, GAP_PERIOD = 300, GAP_START = 160, GAP_TOTAL = 128 * 129 / 2 };
 static struct {
     unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime;
 } plan;
 
 static unsigned omitted(unsigned ep)
 {
+    if (plan.count == GAP_SWEEP && ep == CAPTURE) return GAP_TOTAL;
     return ep == plan.skip ? plan.count : 0;
 }
 
@@ -71,7 +75,11 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
 
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
     unsigned index = s->count * period;
-    if (index >= plan.at) index += period * omitted(endpoint);
+    if (endpoint == CAPTURE && plan.count == GAP_SWEEP) {
+        index = s->count ? s->target - plan.start + 1 : 0;
+        if (index % GAP_PERIOD == GAP_START && index / GAP_PERIOD < 128)
+            index += index / GAP_PERIOD + 1;
+    } else if (index >= plan.at) index += period * omitted(endpoint);
     /* The data endpoints start on the next SOF. Only feedback has to wait
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
     if (endpoint == FEEDBACK) index += -plan.start & (FB_PERIOD - 1u);
@@ -88,7 +96,7 @@ static uint32_t sample(unsigned frame, unsigned channel)
 }
 
 static unsigned checked, mismatches, silence;
-static unsigned lost, muted, recovery_tick;
+static unsigned lost, muted, recovery_tick, gap_lost, gap_index, gap_length;
 static unsigned first_frame, first_channel;
 static uint32_t first_expected, first_received;
 
@@ -114,7 +122,7 @@ static void check_frame(const uint32_t *data, unsigned tick)
     }
     /* Only the named fault may break continuity, and only for 5 ms after
      * polling resumes. All eight channel tags and frame numbers must agree. */
-    if (plan.recover && tick >= plan.at && tick < plan.at + plan.count + 40) {
+    if (plan.recover && tick >= gap_index && tick < gap_index + gap_length + 40) {
         if (plan.skip == PLAYBACK && !data[0]) {
             for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
             ++muted;
@@ -123,8 +131,9 @@ static void check_frame(const uint32_t *data, unsigned tick)
         }
         if (plan.skip == CAPTURE && data[0]) {
             unsigned gap = ((data[0] >> 8) - checked - lost) & 0x1ffff;
-            if (gap && gap + lost <= (plan.count + 32) * MAX_FRAMES) {
+            if (gap && gap + gap_lost <= (gap_length + 32) * MAX_FRAMES) {
                 lost += gap;
+                gap_lost += gap;
                 recovery_tick = tick;
             }
         }
@@ -138,7 +147,9 @@ static void reset_signal(unsigned rate)
 {
     (void)rate;
     checked = mismatches = silence = 0;
-    lost = muted = recovery_tick = 0;
+    lost = muted = recovery_tick = gap_lost = 0;
+    gap_index = plan.at;
+    gap_length = plan.count == GAP_SWEEP ? 1 : plan.count;
 }
 
 static int check_signal(unsigned rate)
@@ -283,6 +294,14 @@ static int stream(const Audio *audio, unsigned seconds)
                     ++bad_in;
                 } else {
                     received += (unsigned)n / FRAME_BYTES;
+#ifdef UAC2_LOOPBACK
+                    if (plan.count == GAP_SWEEP && gap_length < 128 &&
+                            in.last - plan.start >= gap_index + GAP_PERIOD) {
+                        gap_index += GAP_PERIOD;
+                        ++gap_length;
+                        gap_lost = 0;
+                    }
+#endif
                     for (unsigned i = 0; i < (unsigned)n / 4; i += CHANNELS)
                         check_frame(completed + i, in.last - plan.start);
                 }
@@ -364,7 +383,9 @@ void exercise(chanend c_out[2], chanend c_in[3])
         int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
                     (plan.prime == 0 || plan.prime == 80) &&
                     (!plan.profile || !plan.jitter) && plan.jitter <= 40 && plan.skip <= FEEDBACK &&
-                    plan.count <= 128 && !!plan.count == !!plan.skip && plan.recover <= 1 &&
+                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.skip == CAPTURE &&
+                     plan.recover && seconds == 5 && plan.at == GAP_START)) &&
+                    !!plan.count == !!plan.skip && plan.recover <= 1 &&
                     (!plan.recover || plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
                     (plan.at >= 80 || (!plan.at && (!plan.skip || plan.skip == CAPTURE))) &&
                     plan.at <= 4800000 && plan.at + plan.count * (plan.skip == FEEDBACK ? FB_PERIOD : 1)

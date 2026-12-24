@@ -1,4 +1,5 @@
 """Check a Beagle USB 480 trace of the eight-channel reference profile offline."""
+from bisect import bisect_right
 from collections import Counter
 from struct import iter_unpack
 
@@ -41,7 +42,15 @@ class Schedule:
         assert 0 <= jitter and 8 <= times[0] - jitter
         assert all(t + jitter <= (112 if ep == FEEDBACK else 96) for ep, t in self.offsets.items())
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
-        if skip:
+        self.sweep = skip == "IN:sweep"
+        if self.sweep:
+            assert seconds == 5 and recovery, "IN:sweep requires five seconds and recovery checking"
+            self.skip, self.at, self.count = CAPTURE, 160, 129
+            self.gaps = {160 + 300 * i: i + 1 for i in range(128)}
+            # Transaction counts immediately before each gap, excluding all
+            # prior omissions. Independent of the host's running target tick.
+            self.before = [at - i * (i + 1) // 2 for i, at in enumerate(self.gaps)]
+        elif skip:
             name, tick, *length = skip.split(":")
             assert len(length) <= 1
             self.count = int(length[0]) if length else 1
@@ -51,10 +60,20 @@ class Schedule:
             assert self.at >= 80 or (self.at == 0 and self.skip == CAPTURE)
             assert self.at + self.count * PERIOD[self.skip] <= seconds * 8000 - 80
             assert self.at % PERIOD[self.skip] == 0, "Feedback is due every eighth microframe"
+            self.gaps = {self.at: self.count}
         assert not recovery or self.skip in (CAPTURE, PLAYBACK)
 
     def omitted(self, ep):
-        return self.count if self.skip == ep else 0
+        return sum(self.gaps.values()) if self.skip == ep else 0
+
+    def planned(self, ep, start, first, missing):
+        return ep == self.skip and self.gaps.get(first - start - (-start % PERIOD[ep])) == missing
+
+    def window(self, index):
+        if self.sweep:
+            at = self.at + ((index - self.at) // 300) * 300
+            return at, self.gaps.get(at, 0)
+        return self.at, self.count
 
     def arguments(self):
         return ["timed", *(self.offsets[ep] for ep in PERIOD), self.jitter,
@@ -94,7 +113,10 @@ class Schedule:
     def check(self, ep, count, start, tick, offset):
         index = tick - start
         due = count * PERIOD[ep]
-        if ep == self.skip and due >= self.at:
+        if self.sweep and ep == CAPTURE:
+            n = bisect_right(self.before, count)
+            due += n * (n + 1) // 2
+        elif ep == self.skip and due >= self.at:
             due += self.count * PERIOD[ep]
         due += -start % PERIOD[ep]
         assert index == due, f"EP {ep:02x}: expected microframe {due}, got {index}"
@@ -144,6 +166,7 @@ class AudioStream:
         self.frames = Counter()
         self.silence = 0
         self.lost = self.muted = self.recovered = 0
+        self.gap_loss = Counter()
         self.order = Counter()
         self.tick = None
         self.tokens = []
@@ -174,6 +197,11 @@ class AudioStream:
         assert not remainder and (self.rate - 1) // 8000 <= size <= self.rate // 8000 + 1, (
             tick, ep, len(payload))
         self.sizes[ep][size] += 1
+        plan = self.schedule
+        recover = False
+        if ep == CAPTURE and plan and plan.recovery:
+            at, length = plan.window(tick - self.start)
+            recover = length and at <= tick - self.start < at + length + 40
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
@@ -185,8 +213,7 @@ class AudioStream:
                         self.silence += 1
                         continue
                     frame += self.lost
-                    plan = self.schedule
-                    if plan and plan.recovery and plan.at <= tick - self.start < plan.at + plan.count + 40:
+                    if recover:
                         if plan.skip == PLAYBACK and not any(samples):
                             self.muted += 1
                             self.recovered = tick - self.start + 1
@@ -195,8 +222,10 @@ class AudioStream:
                             gap = ((samples[0] >> 8) - frame) % 131072
                             if gap:
                                 self.lost += gap
-                                assert self.lost <= (plan.count + 32) * (self.rate // 8000 + 1), (
-                                    f"Repeated frame or excessive loss at {tick}: {gap}")
+                                self.gap_loss[at] += gap
+                                assert self.gap_loss[at] <= (length + 32) * (self.rate // 8000 + 1), (
+                                    f"Repeated frame or excessive loss at {tick}: delta "
+                                    f"{gap if gap < 65536 else gap - 131072} after {length} missed IN")
                                 frame += gap
                                 self.recovered = tick - self.start
                     assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
@@ -220,7 +249,7 @@ class AudioStream:
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
             missing = self.schedule.omitted(ep) if self.schedule else 0
-            assert abs(self.frames[ep] - self.rate * (seconds - missing / 8000)) <= 80 * seconds
+            assert abs(self.frames[ep] - int(self.rate * seconds - missing * self.rate // 8000)) <= 80 * seconds
         if self.loopback:
             assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
             matched = (self.frames[CAPTURE] - self.silence - self.muted) * 8

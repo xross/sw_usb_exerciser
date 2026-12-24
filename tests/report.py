@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from struct import unpack
+from struct import iter_unpack, unpack
 import sys
 from uuid import uuid4
 
@@ -74,6 +74,45 @@ def descriptors(data):
             yield f"EP {d[2]:02x} · attributes {d[3]:02x} · max {int.from_bytes(d[4:6], 'little')} B · bInterval {d[6]}"
 
 
+class GapMeasurements:
+    """Measure every recovery even if the strict checker stopped at the first error."""
+
+    def __init__(self, stream, schedule):
+        self.stream = stream
+        self.schedule = schedule
+        self.expected = None
+        self.case = None
+        stream["sweep"] = []
+
+    def observe(self, tick, data):
+        index = tick - self.stream["start"]
+        at, length = self.schedule.window(index)
+        if length and (not self.case or self.case["missed"] != length):
+            self.case = dict(missed=length, tick=tick, lost=0, backward=0, corrupt=0, late=0, events=[])
+            self.stream["sweep"].append(self.case)
+        if len(data) % 32 or not data:
+            if self.case:
+                self.case["corrupt"] += 1
+            return
+        for words in iter_unpack("<8I", data):
+            if self.expected is None and not any(words):
+                continue
+            frame = (words[0] >> 8) & 0x1ffff
+            if self.case:
+                if any(word != (ch << 25 | frame << 8) for ch, word in enumerate(words, 1)):
+                    self.case["corrupt"] += 1
+                    continue
+                delta = (frame - self.expected + 65536) % 131072 - 65536 if self.expected is not None else 0
+                if delta:
+                    self.case["lost"] += max(0, delta)
+                    self.case["backward"] += max(0, -delta)
+                    if tick - self.case["tick"] >= 40:
+                        self.case["late"] += 1
+                    if len(self.case["events"]) < 12:
+                        self.case["events"].append([tick, delta])
+            self.expected = (frame + 1) & 0x1ffff
+
+
 def index_trace(trace, out, summary, schedule):
     # Bound both the number of records in a browser page and the points per graph.
     folder = out / "trace"
@@ -82,6 +121,7 @@ def index_trace(trace, out, summary, schedule):
     summary.update(pages=pages, controls=controls, streams=streams, packets=0, naks=0,
                    descriptors=[], issues=[], sof=0)
     current = None
+    measurement = None
     request, descriptor = "", bytearray()
     tick, origin, sof = -1, None, 0
     last = {}
@@ -160,6 +200,8 @@ def index_trace(trace, out, summary, schedule):
                         current = dict(start=tick, rate=rates[len(streams)] if len(streams) < len(rates) else 0,
                                        endpoints={}, gaps=[], series=[])
                         streams.append(current)
+                        if schedule and schedule.sweep:
+                            measurement = GapMeasurements(current, schedule)
                         last.clear()
                     current["end"] = tick
                     offset = start - sof
@@ -178,13 +220,13 @@ def index_trace(trace, out, summary, schedule):
                         prev = current["start"] + (-current["start"] % PERIOD[ep]) - PERIOD[ep]
                     if tick - prev != PERIOD[ep] and (schedule or ep in last):
                         missing = (tick - prev) // PERIOD[ep] - 1
-                        planned = schedule and ep == schedule.skip and (
-                            prev + PERIOD[ep] == current["start"] + schedule.at + (-current["start"] % PERIOD[ep])
-                            and missing == schedule.omitted(ep))
+                        planned = schedule and schedule.planned(ep, current["start"], prev + PERIOD[ep], missing)
                         flag = f"{'Planned' if planned else 'Unexpected'} gap · {missing} {label}"
-                        if len(current["gaps"]) < 100:
+                        if len(current["gaps"]) < 256:
                             current["gaps"].append([tick, flag])
                     last[ep] = tick, start
+                    if ep == CAPTURE and measurement:
+                        measurement.observe(tick, data)
                     if len(group) != 2 or group[1][1] != DATA0:
                         flag = "Missing or invalid DATA0"
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)
