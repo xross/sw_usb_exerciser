@@ -478,6 +478,11 @@ These specifications have no automated test at this time.
    Pass criteria: each direction meets the common criteria while it is
    active.
 
+   Digital loopback returns audio only while the two directions are
+   active. For one direction alone, the test must use the analogue
+   connections between the two boards, on the first two channels. The
+   check is then of signal and continuity, not of each sample value.
+
 .. test-spec:: Repeated restarts
    :id: S_CYCLING
    :status: planned

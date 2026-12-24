@@ -18,19 +18,23 @@ Equipment
      - Runs the ``2AMi8o8xxxxxx`` configuration of ``sw_usb_audio``, loaded
        into RAM for each session.
    * - USB host
-     - XK-EVK-XU316-AIV
-     - Runs ``app_xuh_uac2``. It enumerates the device, sends the test signal
-       and checks the returned samples.
+     - XK-AUDIO-316-MC
+     - Runs ``app_xuh_uac2`` on tile 0. It enumerates the device, sends the
+       test signal and checks the returned samples.
    * - USB analyser
      - Total Phase Beagle USB 480
      - Records all packets between the host and the device. The test PC
        checks the trace offline.
+   * - VBUS supply
+     - 5 V source and a splitter cable
+     - Supplies VBUS to the device. The host board cannot supply VBUS.
    * - Test PC
-     - Two XTAG adapters and the analyser
+     - The on-board XTAG adapters of the two boards and the analyser
      - Starts the applications with ``Pyxrun``. It does not carry USB audio.
 
-The USB host connects to the device through the analyser. There are no
-analogue connections. The audio path is::
+The ``USB DEVICE`` connector of the host connects to the ``USB DEVICE``
+connector of the device through the analyser. The regression does not use
+the analogue connectors. The audio path is::
 
     USB OUT -> lib_xua -> I2S TX -> PCM5122 digital loopback -> I2S RX -> lib_xua -> USB IN
 
@@ -38,6 +42,11 @@ The device build uses ``I2S_LOOPBACK=1`` and ``USB_LOOPBACK=0``. The four
 DACs return their I2S input on their data output, thus each sample goes
 through the device FIFOs and the physical I2S pins. Software loopback
 inside the device firmware is not used, because it bypasses AudioHub and I2S.
+
+The first two analogue outputs of each board connect to the first two
+analogue inputs of the other board. These connections are for the planned
+tests that have only playback or only capture active
+(:need:`S_SPLIT`). Digital loopback cannot return audio in these tests.
 
 *****************
 Device under test

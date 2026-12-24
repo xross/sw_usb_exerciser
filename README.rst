@@ -4,8 +4,8 @@ sw_usb_exerciser: USB exerciser
 
 ``app_xuh_uac2`` tests eight-channel USB Audio Class 2 playback, capture
 and explicit feedback at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
-It runs on an XK-EVK-XU316 connected to an XK-AUDIO-316-MC running the
-XMOS USB Audio Reference Design.
+It runs on an XK-AUDIO-316-MC as the USB host. The device is a second
+XK-AUDIO-316-MC running the XMOS USB Audio Reference Design.
 The test PC controls the two debug adapters. It does not carry USB audio.
 
 The application uses the non-blocking packet API in
@@ -17,10 +17,11 @@ produces an offline HTML report. A Beagle capture adds a packet viewer.
 Hardware
 ========
 
-Connect the USB host and device directly, with VBUS supplied on the host
-connection. Connect an XTAG to each board. For the digital test, set the
-XK-AUDIO-316-MC DAC I2S/TDM jumpers to I2S (2–3). No analogue cables are
-required. The data path is::
+Connect the ``USB DEVICE`` connectors of the two boards. The host board
+cannot supply VBUS. Supply 5 V on VBUS from an external source, for example
+with a splitter cable. Connect the ``DEBUG`` connector of each board to the
+test PC. For the digital test, set the DAC I2S/TDM jumpers of the device
+board to I2S (2–3). No analogue cables are required. The data path is::
 
     USB OUT -> lib_xua -> I2S TX -> PCM5122 digital loopback -> I2S RX -> lib_xua -> USB IN
 
@@ -281,8 +282,8 @@ all slots and sets both interfaces to alternate setting 0.
 Optional Beagle USB 480 capture
 ===============================
 
-Connect the XK-EVK-XU316 to the Beagle target host port and the
-XK-AUDIO-316-MC to its target device port. Connect the analysis port
+Connect the host board to the Beagle target host port and the
+device board to its target device port. Connect the analysis port
 to the test PC. Extract the `Beagle Software API
 <https://www.totalphase.com/products/beagle-software-api/>`_ for the PC
 architecture outside the repository. With the same images, environment
