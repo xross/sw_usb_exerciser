@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 
 from report import configuration, publish
-from uac2_trace import Schedule, check_trace
+from uac2_trace import Schedule, check_trace, microframes
 
 BENCH = ("XUH_HOST_ADAPTER", "XUH_DEVICE_ADAPTER", "XUH_DEVICE_XE", "BEAGLE_SERIAL")
 
@@ -13,19 +13,24 @@ history = []
 
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
-        recovery=0, prime=0, keep_trace=True):
-    """The caller reserves both adapters and supplies the two images."""
+        recovery=0, prime=0, keep_trace=True, repeat=1, end=0):
+    """The caller reserves both adapters and supplies the two images.
+
+    The host runs the list of rates ``repeat`` times in one enumeration.
+    """
     import Pyxrun  # Requires XTC Tools. The hardware-free tests must not.
 
     host = os.environ["XUH_HOST_ADAPTER"]
     device = os.environ["XUH_DEVICE_ADAPTER"]
-    assert 1 <= len(rates) <= 32 and 1 <= seconds <= 600
+    assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {44100, 48000, 88200, 96000, 176400, 192000}
     assert order or not (jitter or skip), "Set a schedule for jitter or missed transactions"
     assert recovery in (0, 1) and (not recovery or (skip and mode == "loopback" and "BEAGLE_SERIAL" in os.environ))
     assert order or not prime
-    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime) if order else None
+    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime, end) if order else None
     args = schedule.arguments() if schedule else []
+    ms = microframes(seconds) // 8
+    base, rates = rates, rates * repeat
     timeout = 15 + len(rates) * (seconds + 1)
     assert host and device and host != device
     assert mode in ("duplex", "loopback")
@@ -34,9 +39,9 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     assert host_xe.is_file() and device_xe.is_file()
 
     def run_host():
-        marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {seconds} s each"
+        marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
         return Pyxrun.run(host_xe, adapter_id=host, timeout=timeout,
-                          appargs=[seconds, *args, *rates],
+                          appargs=[ms, repeat, *args, *base],
                           log_path=tmp_path / "host.log",
                           until=marker)
 

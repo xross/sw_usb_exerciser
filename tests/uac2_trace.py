@@ -11,15 +11,30 @@ FRAME_BYTES = 32
 TAIL = 80  # The host stops playback this many microframes before capture.
 
 
+def microframes(seconds):
+    """Microframes in a stream. The length is a whole number of milliseconds."""
+    total = round(seconds * 8000)
+    assert abs(seconds * 8000 - total) < 1e-6 and total % 8 == 0, "Use a whole number of milliseconds"
+    return total
+
+
 class Schedule:
-    """Token offsets in microseconds. The optional omission uses a stream-relative tick."""
+    """Token offsets in microseconds. Each omission uses a stream-relative tick.
+
+    ``skip`` names one omission, such as ``IN:4000:64``, a sweep, or two
+    omissions on different endpoints joined by ``+``. With ``end`` an omission
+    can continue to the end of the stream, and capture has no limit for
+    silence or lost frames after the omission starts.
+    """
 
     endpoints = {"OUT": PLAYBACK, "IN": CAPTURE, "FB": FEEDBACK}
 
     profiles = ("fixed", "extreme", "move-in", "move-out", "move-fb", "random", "sweep")
 
-    def __init__(self, order, jitter, skip, seconds, seed=1, recovery=False, prime=0):
+    def __init__(self, order, jitter, skip, seconds, seed=1, recovery=False, prime=0, end=False):
         assert prime in (0, 80)
+        self.end = bool(end)
+        self.total = microframes(seconds)
         self.prime = prime
         self.profile = order.lower() if order.lower() in self.profiles[1:] else "fixed"
         self.seed = seed
@@ -44,7 +59,11 @@ class Schedule:
         assert 0 <= jitter and 8 <= times[0] - jitter
         assert all(t + jitter <= (112 if ep == FEEDBACK else 96) for ep, t in self.offsets.items())
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
+        # Omissions that are not a sweep: endpoint -> (first microframe, transactions).
+        self.omissions = {}
         self.sweep = skip in ("IN:sweep", "OUT:sweep", "FB:sweep")
+        assert not self.end or (recovery and skip and not self.sweep), (
+            "An omission at the end of a stream requires recovery checking")
         if self.sweep:
             self.skip, self.at, self.count = self.endpoints[skip[:-6]], 160, 129
             if self.skip == FEEDBACK:
@@ -61,34 +80,67 @@ class Schedule:
             # prior omissions. Independent of the host's running target tick.
             self.before = [at // PERIOD[self.skip] - i * (i + 1) // 2 for i, at in enumerate(self.gaps)]
         elif skip:
-            name, tick, *length = skip.split(":")
-            assert len(length) <= 1
-            self.count = int(length[0]) if length else 1
-            assert 1 <= self.count <= 128
-            self.skip = self.endpoints[name.strip().upper()]
-            self.at = int(tick)
-            assert self.at >= 80 or (self.at == 0 and self.skip == CAPTURE)
-            assert self.at + self.count * PERIOD[self.skip] <= seconds * 8000 - 80 - TAIL
-            assert self.at % PERIOD[self.skip] == 0, "Feedback is due every eighth microframe"
+            items = skip.split("+")
+            assert len(items) <= 2, "Specify one or two omissions"
+            for item in items:
+                name, tick, *length = item.split(":")
+                assert len(length) <= 1
+                count = int(length[0]) if length else 1
+                assert 1 <= count <= 128
+                ep = self.endpoints[name.strip().upper()]
+                assert ep not in self.omissions, f"Duplicate omission on {name}"
+                at = int(tick)
+                assert at >= 80 or (at == 0 and ep == CAPTURE)
+                # Normally the stream continues for 10 ms after the omission.
+                limit = self.total - 80 - TAIL
+                if self.end:
+                    assert ep != FEEDBACK
+                    limit = self.total - (TAIL if ep == PLAYBACK else 0)
+                assert at + count * PERIOD[ep] <= limit
+                assert at % PERIOD[ep] == 0, "Feedback is due every eighth microframe"
+                self.omissions[ep] = (at, count)
+            # The first omission, for the host arguments and the report.
+            self.skip = self.endpoints[items[0].split(":")[0].strip().upper()]
+            self.at, self.count = self.omissions[self.skip]
             self.gaps = {self.at: self.count}
-        assert not recovery or self.skip in (CAPTURE, PLAYBACK)
+        assert not recovery or (self.skip and all(ep in (CAPTURE, PLAYBACK) for ep in self.omissions))
 
     def omitted(self, ep):
-        return sum(self.gaps.values()) if self.skip == ep else 0
+        if self.sweep:
+            return sum(self.gaps.values()) if self.skip == ep else 0
+        return self.omissions.get(ep, (0, 0))[1]
 
     def planned(self, ep, start, first, missing):
-        return ep == self.skip and self.gaps.get(first - start - (-start % PERIOD[ep])) == missing
+        index = first - start - (-start % PERIOD[ep])
+        if self.sweep:
+            return ep == self.skip and self.gaps.get(index) == missing
+        return self.omissions.get(ep) == (index, missing)
 
     def window(self, index):
+        """The recovery window that contains or precedes this microframe: start and length."""
         if self.sweep:
             at = self.at + ((index - self.at) // self.window_length) * self.window_length
             return at, self.gaps.get(at, 0)
-        return self.at, self.count
+        if not self.omissions:
+            return 0, 0
+        # Omissions on two endpoints share one window, from the first start to the last end.
+        at = min(at for at, _ in self.omissions.values())
+        return at, max(at + count for at, count in self.omissions.values()) - at
+
+    def missed(self, ep, at):
+        """Transactions that this endpoint omits in the recovery window at ``at``."""
+        if self.sweep:
+            return self.gaps.get(at, 0) if ep == self.skip else 0
+        return self.omissions.get(ep, (0, 0))[1]
 
     def arguments(self):
+        number = lambda ep: list(PERIOD).index(ep) + 1 if ep else 0
+        second = next((ep for ep in self.omissions if ep != self.skip), None)
+        at2, count2 = self.omissions.get(second, (0, 0))
         return ["timed", *(self.offsets[ep] for ep in PERIOD), self.jitter,
-                list(PERIOD).index(self.skip) + 1 if self.skip else 0, self.at,
-                self.profiles.index(self.profile), self.seed, self.count, int(self.recovery), self.prime]
+                number(self.skip), self.at,
+                self.profiles.index(self.profile), self.seed, self.count, int(self.recovery), self.prime,
+                number(second), at2, count2, int(self.end)]
 
     def position(self, ep, index):
         if index < self.prime:
@@ -126,8 +178,8 @@ class Schedule:
         if self.sweep and ep == self.skip:
             n = bisect_right(self.before, count)
             due += n * (n + 1) // 2 * PERIOD[ep]
-        elif ep == self.skip and due >= self.at:
-            due += self.count * PERIOD[ep]
+        elif ep in self.omissions and due >= self.omissions[ep][0]:
+            due += self.omissions[ep][1] * PERIOD[ep]
         due += -start % PERIOD[ep]
         assert index == due, f"EP {ep:02x}: expected microframe {due}, got {index}"
         target = self.position(ep, index)
@@ -166,7 +218,7 @@ class AudioStream:
         self.rate = rate
         # Number of OUT packets in a complete stream, if known.
         self.playback_packets = seconds and (
-            seconds * 8000 - TAIL - (schedule.omitted(PLAYBACK) if schedule else 0))
+            microframes(seconds) - TAIL - (schedule.omitted(PLAYBACK) if schedule else 0))
         self.tail = 0
         self.loopback = loopback
         self.schedule = schedule
@@ -216,7 +268,9 @@ class AudioStream:
         recover = False
         if ep == CAPTURE and plan and plan.recovery:
             at, length = plan.window(tick - self.start)
-            recover = length and at <= tick - self.start < at + length + 40
+            # Recovery must end 5 ms after the last omission, unless the stream ends first.
+            recover = length and at <= tick - self.start and (plan.end or tick - self.start < at + length + 40)
+            missed_out, missed_in = plan.missed(PLAYBACK, at), plan.missed(CAPTURE, at)
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
@@ -234,21 +288,24 @@ class AudioStream:
                         self.tail += 1
                         continue
                     if recover:
-                        if plan.skip == PLAYBACK and not any(samples):
+                        # At the end of a stream there is no limit: the device can
+                        # keep frames that it did not play or send.
+                        if (missed_out or plan.end) and not any(samples):
                             self.muted += 1
                             self.gap_muted[at] += 1
-                            assert self.gap_muted[at] <= (length + 32) * (self.rate // 8000 + 1), (
-                                f"Excessive silence at {tick} after {length} missed OUT")
+                            assert plan.end or self.gap_muted[at] <= (missed_out + 32) * (self.rate // 8000 + 1), (
+                                f"Excessive silence at {tick} after {missed_out} missed OUT")
                             self.recovered = tick - self.start + 1
                             continue
-                        if plan.skip == CAPTURE:
+                        if missed_in or plan.end:
                             gap = ((samples[0] >> 8) - frame) % 131072
                             if gap:
                                 self.lost += gap
                                 self.gap_loss[at] += gap
-                                assert self.gap_loss[at] <= (length + 32) * (self.rate // 8000 + 1), (
+                                limit = self.frames[PLAYBACK] if plan.end else (missed_in + 32) * (self.rate // 8000 + 1)
+                                assert self.gap_loss[at] <= limit, (
                                     f"Repeated frame or excessive loss at {tick}: delta "
-                                    f"{gap if gap < 65536 else gap - 131072} after {length} missed IN")
+                                    f"{gap if gap < 65536 else gap - 131072} after {missed_in} missed IN")
                                 frame += gap
                                 self.recovered = tick - self.start
                     assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
@@ -262,7 +319,7 @@ class AudioStream:
     def finish(self, seconds):
         for ep, period in PERIOD.items():
             omitted = self.schedule.omitted(ep) if self.schedule else 0
-            assert self.count[ep] == (seconds * 8000 - (TAIL if ep == PLAYBACK else 0)) // period - omitted, (
+            assert self.count[ep] == (microframes(seconds) - (TAIL if ep == PLAYBACK else 0)) // period - omitted, (
                 ep, self.count[ep])
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
@@ -273,11 +330,15 @@ class AudioStream:
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
             missing = (self.schedule.omitted(ep) if self.schedule else 0) + (TAIL if ep == PLAYBACK else 0)
-            assert abs(self.frames[ep] - int(self.rate * seconds - missing * self.rate // 8000)) <= 80 * seconds
+            assert abs(self.frames[ep] - int(self.rate * seconds - missing * self.rate // 8000)) <= max(20, 80 * seconds)
         if self.loopback:
             assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
             returned = self.frames[CAPTURE] - self.silence - self.muted - self.tail
-            assert returned + self.lost == self.frames[PLAYBACK], (
+            # With an omission at the end, the last frames need not return.
+            complete = returned + self.lost == self.frames[PLAYBACK]
+            if self.schedule and self.schedule.end:
+                complete = 0 < returned and returned + self.lost <= self.frames[PLAYBACK]
+            assert complete, (
                 f"Returned {returned + self.lost} of {self.frames[PLAYBACK]} playback frames")
             matched = returned * 8
             if self.schedule and self.schedule.recovery:

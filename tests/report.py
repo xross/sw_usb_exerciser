@@ -17,7 +17,7 @@ import sys
 from uuid import uuid4
 
 from uac2_trace import (ACK, CAPTURE, DATA0, DATA1, FEEDBACK, IN, NAK, OUT, PERIOD,
-                        PLAYBACK, SETUP, SOF, TAIL, Schedule, check_trace)
+                        PLAYBACK, SETUP, SOF, TAIL, Schedule, check_trace, microframes)
 
 HERE = Path(__file__).resolve().parent
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
@@ -147,7 +147,7 @@ def index_trace(trace, out, summary, schedule):
     tick, origin, sof = -1, None, 0
     last = {}
     pending_event = None
-    step = max(1, summary["seconds"] * 8000 // 320)
+    step = max(1, microframes(summary["seconds"]) // 320)
 
     def flush():
         if not rows:
@@ -291,7 +291,7 @@ def publish(source, root, config, schedule, error=None):
     captured = datetime.fromtimestamp(trace.stat().st_mtime, timezone.utc) if trace.exists() else now
     summary = dict(config, id=name, date=now.isoformat(timespec="seconds"),
                    captured=captured.isoformat(timespec="seconds"), recovery=bool(schedule and schedule.recovery),
-                   prime=schedule.prime if schedule else 0,
+                   prime=schedule.prime if schedule else 0, end=bool(schedule and schedule.end),
                    result="FAIL" if error else "PASS", error=str(error or ""), streams=[], pages=[])
     if log.exists():
         shutil.copyfile(log, out / "host.log")
@@ -341,7 +341,9 @@ if __name__ == "__main__":
     parser.add_argument("source", type=Path)
     parser.add_argument("--root", type=Path, default=Path("reports"))
     parser.add_argument("--rates", default="48000")
-    parser.add_argument("--seconds", type=int, default=1)
+    parser.add_argument("--seconds", type=float, default=1)
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--end", action="store_true")
     parser.add_argument("--mode", choices=["loopback", "duplex"], default="loopback")
     parser.add_argument("--order")
     parser.add_argument("--skip")
@@ -350,15 +352,15 @@ if __name__ == "__main__":
     parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--prime", type=int, default=0)
     a = parser.parse_args()
-    rates = list(map(int, a.rates.split(",")))
+    rates = list(map(int, a.rates.split(","))) * a.repeat
     config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip)
     if (a.recovery or a.skip or a.jitter or a.prime) and not a.order:
         parser.error("--order is required for fault injection or jitter")
-    plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime) if a.order else None
+    plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end) if a.order else None
     failure = None
     try:
         check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan)
-        marker = f"PASS: UAC2 {a.mode} {rates[0]} Hz, {len(rates)} streams, {a.seconds} s each"
+        marker = f"PASS: UAC2 {a.mode} {rates[0]} Hz, {len(rates)} streams, {microframes(a.seconds) // 8} ms each"
         assert marker in (a.source / "host.log").read_text(), "Missing host PASS"
     except Exception as exc:
         failure = str(exc) or type(exc).__name__

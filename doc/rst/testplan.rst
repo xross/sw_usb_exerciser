@@ -250,6 +250,18 @@ Streaming tests
    Pass criteria: the common criteria for each of the nine streams. Each
    stream starts at frame 0 and contains no sample of an earlier stream.
 
+.. test-spec:: Repeated restarts
+   :id: S_CYCLING
+   :status: implemented
+   :tags: restart
+   :specifies: R_RESTART, R_START, R_STOP
+
+   120 streams of 250 ms in one enumeration. The host repeats this sequence
+   15 times: 44.1, 44.1, 48, 96, 96, 192, 176.4 and 88.2 kHz. There are 30
+   restarts at the same rate and 89 rate changes.
+
+   Pass criteria: as :need:`S_RESTART`, for each of the 120 streams.
+
 Service timing tests
 ====================
 
@@ -416,6 +428,96 @@ window the checks are strict.
    gap 4, and the device played 24 silent frames outside the recovery
    window. The test is correct to fail in this condition.
 
+.. test-spec:: IN and OUT gaps at the same time
+   :id: S_BOTH_GAPS
+   :status: implemented
+   :tags: recovery
+   :specifies: R_IN_GAP, R_OUT_GAP
+   :rate: 44100, 96000, 192000
+
+   One stream of 1 s with one IN gap and one OUT gap. There is one test
+   case for each of these pairs of gaps. The numbers are the first omitted
+   microframe and the number of omitted transactions.
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 30 20 20 30
+
+      * - Test case
+        - IN gap
+        - OUT gap
+        - Relation
+      * - ``same``
+        - 4000, 64
+        - 4000, 64
+        - The two gaps are the same.
+      * - ``out-inside``
+        - 4000, 64
+        - 4024, 16
+        - The OUT gap is in the IN gap.
+      * - ``in-inside``
+        - 4024, 16
+        - 4000, 64
+        - The IN gap is in the OUT gap.
+      * - ``out-later``
+        - 4000, 64
+        - 4032, 64
+        - The OUT gap starts in the IN gap and ends after it.
+      * - ``in-later``
+        - 4032, 64
+        - 4000, 64
+        - The IN gap starts in the OUT gap and ends after it.
+      * - ``adjacent``
+        - 4000, 8
+        - 4008, 8
+        - The OUT gap starts when the IN gap ends.
+
+   Pass criteria: the criteria of :need:`S_IN_GAP` and :need:`S_OUT_GAP`
+   in one recovery window. The window starts at the first omitted
+   microframe and ends 5 ms after the last one. In the window, capture can
+   lose frames and can contain silent frames. The limit of the lost frames
+   comes from the length of the IN gap, and the limit of the silent frames
+   from the length of the OUT gap.
+
+.. test-spec:: Restart after a gap at the end of a stream
+   :id: S_AFTER_GAP
+   :status: implemented
+   :tags: recovery, restart
+   :specifies: R_RESTART, R_START
+   :rate: 44100, 96000, 192000
+
+   Four streams of 250 ms (2000 microframes) at one rate in one
+   enumeration. Each stream has the same gap near its end. Playback stops
+   at microframe 1920. There is one test case for each of these gaps:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 26 40
+
+      * - Test case
+        - Gap
+        - Condition at the end of the stream
+      * - ``in-to-end``
+        - IN, 1936 to 1999
+        - The stream stops during the gap.
+      * - ``in-before-end``
+        - IN, 1928 to 1991
+        - Capture gets 8 transactions after the gap.
+      * - ``in-before-playback-end``
+        - IN, 1840 to 1903
+        - Playback stops 16 microframes after the gap.
+      * - ``out-before-end``
+        - OUT, 1848 to 1911
+        - Playback gets 8 transactions after the gap.
+
+   Pass criteria: each stream meets the common criteria up to the first
+   omitted microframe. Each stream starts at frame 0 and contains no sample
+   of an earlier stream. From the first omitted microframe to the end of
+   the stream there is no limit for silent frames or lost frames, and the
+   last playback frames need not return, because the device can stop before
+   recovery is complete. Each frame that capture returns in this interval
+   must be correct, and later than the frame before it.
+
 .. test-spec:: Sweep of 1 to 128 missed feedback transactions
    :id: S_FB_SWEEP
    :status: implemented
@@ -453,28 +555,6 @@ These specifications have no automated test at this time.
    one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
    This test is thus expected to fail with the current ``lib_xua``.
 
-.. test-spec:: IN and OUT gaps at the same time
-   :id: S_BOTH_GAPS
-   :status: planned
-   :tags: recovery
-   :specifies: R_IN_GAP, R_OUT_GAP
-
-   Omit IN and OUT transactions in gaps that overlap, with different
-   lengths and different relative positions.
-
-   Pass criteria: the criteria of :need:`S_IN_GAP` and
-   :need:`S_OUT_GAP`, each for its direction.
-
-.. test-spec:: Restart after recovery
-   :id: S_AFTER_GAP
-   :status: planned
-   :tags: recovery, restart
-   :specifies: R_RESTART
-
-   Stop the stream during a gap and immediately after recovery, then start
-   a new stream.
-
-   Pass criteria: the new stream meets the common criteria.
 
 .. test-spec:: Independent start and stop of playback and capture
    :id: S_SPLIT
@@ -493,16 +573,6 @@ These specifications have no automated test at this time.
    connections between the two boards, on the first two channels. The
    check is then of signal and continuity, not of each sample value.
 
-.. test-spec:: Repeated restarts
-   :id: S_CYCLING
-   :status: planned
-   :tags: restart
-   :specifies: R_RESTART
-
-   Some hundreds of short streams in one enumeration, with repeated sample
-   rate changes.
-
-   Pass criteria: the common criteria for each stream.
 
 Test bench qualification
 ========================

@@ -45,15 +45,15 @@ const s=@DATA@;
 const $=id=>document.getElementById(id), esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const jump=(tick,label)=>`<button data-tick="${tick}">${esc(label)} ↗</button>`;
 const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8'};
-$('title').textContent=`${s.schedule} · ${s.mode} · ${s.rates.map(r=>r/1000).join(' → ')} kHz`;
-$('subtitle').textContent=`${s.seconds} s per stream · ${s.firmware}`;
+$('title').textContent=`${s.schedule} · ${s.mode} · ${s.rates.slice(0,9).map(r=>r/1000).join(' → ')}${s.rates.length>9?' → …':''} kHz`;
+$('subtitle').textContent=`${s.rates.length>1?s.rates.length+' streams · ':''}${s.seconds} s per stream · ${s.firmware}`;
 $('build').textContent=JSON.stringify({captured:s.captured,firmware:s.firmware,host:s.revision,images:s.images,toolchain:s.toolchain,adapters:s.adapters},null,2);
 const failure=s.failureTick;
 $('overview').innerHTML=`${s.error?`<section class="bad">${esc(s.error)} ${failure!=null?jump(failure,'First failure'):''}</section>`:''}
 <section><div class="bar"><strong>${s.pages.length?`${s.packets.toLocaleString()} packets · ${s.sof.toLocaleString()} SOFs · ${s.naks} control NAKs`:'No packet capture'}</strong>
 <span class="spacer"></span><a href="summary.json">JSON</a>${s.host?'<a href="host.log">Host log</a>':''}
 ${s.pages.length?'<a href="beagle.tsv.gz">Raw trace ↓</a><a href="#viewer">Explore packets ↓</a>':''}</div>
-<p class="muted">8 channels · 32-bit subslots · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')} · ${s.recovery?'bounded recovery':'strict'}</p>
+<p class="muted">8 channels · 32-bit subslots · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
 ${(s.issues||[]).slice(0,10).map(([t,x])=>jump(t,`${t}: ${x}`)).join(' ')}</section>`;
 $('enum').hidden=$('viewer').hidden=!s.pages.length;
 $('descriptors').innerHTML=`<p>${(s.descriptors||[]).map(esc).join('<br>')}</p>`+(s.controls||[]).map(([t,x])=>`<p>${jump(t,t)} ${esc(x)}</p>`).join('');

@@ -24,6 +24,12 @@ def test_restart(uac2):
     uac2([44100, 44100, 48000, 48000, 88200, 96000, 176400, 192000, 44100])
 
 
+@spec("S_CYCLING")
+def test_restart_cycling(uac2):
+    # 120 streams: 30 restarts at the same rate and 89 rate changes.
+    uac2([44100, 44100, 48000, 96000, 96000, 192000, 176400, 88200], seconds=0.25, repeat=15)
+
+
 @pytest.mark.parametrize("order", [
     pytest.param(FIXED, id="in-first"),
     pytest.param("OUT:14,FB:42,IN:70", id="out-first"),
@@ -72,3 +78,28 @@ def test_out_gap_sweep(uac2, rate):
 @spec("S_FB_SWEEP")
 def test_feedback_gap_sweep(uac2, rate):
     uac2([rate], seconds=20, order=FIXED, skip="FB:sweep")
+
+
+@pytest.mark.parametrize("gaps", [
+    pytest.param("IN:4000:64+OUT:4000:64", id="same"),
+    pytest.param("IN:4000:64+OUT:4024:16", id="out-inside"),
+    pytest.param("OUT:4000:64+IN:4024:16", id="in-inside"),
+    pytest.param("IN:4000:64+OUT:4032:64", id="out-later"),
+    pytest.param("OUT:4000:64+IN:4032:64", id="in-later"),
+    pytest.param("IN:4000:8+OUT:4008:8", id="adjacent"),
+])
+@spec("S_BOTH_GAPS")
+def test_in_and_out_gaps(uac2, rate, gaps):
+    uac2([rate], seconds=1, order=FIXED, skip=gaps, recovery=1)
+
+
+# Each stream is 2000 microframes. Playback stops at microframe 1920.
+@pytest.mark.parametrize("gap", [
+    pytest.param("IN:1936:64", id="in-to-end"),
+    pytest.param("IN:1928:64", id="in-before-end"),
+    pytest.param("IN:1840:64", id="in-before-playback-end"),
+    pytest.param("OUT:1848:64", id="out-before-end"),
+])
+@spec("S_AFTER_GAP")
+def test_restart_after_gap(uac2, rate, gap):
+    uac2([rate] * 4, seconds=0.25, order=FIXED, skip=gap, recovery=1, end=1)

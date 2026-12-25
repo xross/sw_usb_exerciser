@@ -219,3 +219,106 @@ def test_every_playback_frame_must_return():
         stream.offsets[ep][480] = 1
     with pytest.raises(AssertionError, match="Returned 47514 of 47520 playback frames"):
         stream.finish(1)
+
+
+@spec("S_CHK_SCHED")
+def test_two_omissions_check_each_endpoint():
+    # IN omits microframes 80 to 95 and OUT omits 88 to 91 of a stream that starts at 19.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "IN:80:16+OUT:88:4", 1, recovery=True)
+    for ep, offset, gap in ((CAPTURE, 840, range(80, 96)), (PLAYBACK, 4200, range(88, 92))):
+        count = 0
+        for index in range(200):
+            if index in gap:
+                with pytest.raises(AssertionError, match="expected microframe"):
+                    plan.check(ep, count, 19, 19 + index, offset)
+                continue
+            plan.check(ep, count, 19, 19 + index, offset)
+            count += 1
+        assert 200 - count == plan.omitted(ep) == len(gap)
+    assert not plan.omitted(FEEDBACK)
+    assert plan.planned(CAPTURE, 19, 19 + 80, 16) and plan.planned(PLAYBACK, 19, 19 + 88, 4)
+    assert not plan.planned(PLAYBACK, 19, 19 + 80, 16)
+    # One recovery window, from the first start to the last end.
+    assert plan.window(100) == (80, 16)
+    assert plan.arguments()[5:7] == [2, 80] and plan.arguments()[9] == 16
+    assert plan.arguments()[12:] == [1, 88, 4, 0]
+    with pytest.raises(AssertionError, match="Duplicate"):
+        Schedule("IN:14,FB:42,OUT:70", 0, "IN:80:16+IN:120:4", 1, recovery=True)
+
+
+@spec("S_CHK_BOUND")
+def test_two_omissions_permit_silence_and_loss_in_one_window():
+    def stream():
+        s = after_gap("IN")
+        s.schedule = Schedule("IN:8,FB:49,OUT:90", 0, "IN:80:16+OUT:88:4", 1, recovery=True)
+        return s
+
+    s = stream()
+    s.record(96, 480, CAPTURE, bytes(192))   # Silence from the OUT gap.
+    s.record(97, 480, CAPTURE, pcm(492))     # Then 12 frames are lost.
+    assert (s.muted, s.lost) == (6, 12)
+    with pytest.raises(AssertionError, match="Repeated frame"):
+        s.record(98, 480, CAPTURE, pcm(492))
+    # The limit of the silence comes from the 4 missed OUT, not the 16 missed IN:
+    # 36 packets of seven frames.
+    s = stream()
+    for tick in range(96, 132):
+        s.record(tick, 480, CAPTURE, bytes(224))
+    assert s.muted == 252
+    with pytest.raises(AssertionError, match="Excessive silence at 132 after 4 missed OUT"):
+        s.record(132, 480, CAPTURE, bytes(224))
+    # The window ends 5 ms after the last omission.
+    s = stream()
+    s.count[CAPTURE] = 120
+    with pytest.raises(AssertionError, match="expected"):
+        s.record(136, 480, CAPTURE, bytes(192))
+
+
+def ends_in_gap(end=True):
+    """250 ms at 48 kHz. IN stops 64 microframes early; 60 frames are in the device."""
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "IN:1936:64", 0.25, recovery=True, end=end)
+    stream = AudioStream(48000, True, plan, 0.25)
+    stream.start = 0
+    stream.count.update({PLAYBACK: 2000 - TAIL, CAPTURE: 1936, FEEDBACK: 250})
+    stream.frames[PLAYBACK] = 6 * (2000 - TAIL)
+    stream.frames[CAPTURE] = 6 * 1936
+    stream.silence = 6 * 1936 - (6 * (2000 - TAIL) - 60)
+    stream.feedback[393216] = 1
+    for ep in stream.offsets:
+        stream.offsets[ep][840] = 1
+    return stream
+
+
+@spec("S_CHK_END")
+def test_omission_at_the_end_does_not_require_the_last_frames():
+    with pytest.raises(AssertionError):  # Without the option the omission must end earlier.
+        ends_in_gap(end=False)
+    with pytest.raises(AssertionError, match="requires recovery"):
+        Schedule("IN:14,FB:42,OUT:70", 0, "IN:1936:64", 0.25, end=True)
+    stream = ends_in_gap()
+    assert stream.schedule.total == 2000 and stream.schedule.omitted(CAPTURE) == 64
+    stream.finish(0.25)
+    # The option does not permit more frames than the host sent.
+    stream = ends_in_gap()
+    stream.lost = 61
+    with pytest.raises(AssertionError, match="Returned 11521 of 11520 playback frames"):
+        stream.finish(0.25)
+
+
+@spec("S_CHK_END")
+def test_omission_at_the_end_keeps_the_order_of_frames():
+    # OUT omits 64 transactions that end 8 microframes before playback stops.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "OUT:1848:64", 0.25, recovery=True, end=True)
+    stream = AudioStream(48000, True, plan, 0.25)
+    stream.start = 0
+    stream.count.update({PLAYBACK: 2000 - TAIL - 64, CAPTURE: 1900})
+    stream.frames[PLAYBACK] = 6 * (2000 - TAIL - 64)
+    stream.frames[CAPTURE] = 11000
+    # Silence and lost frames have no limit after the omission starts. The
+    # usual limit for 64 missed OUT is 672 silent frames.
+    for tick in range(1900, 1997):
+        stream.record(tick, 840, CAPTURE, bytes(224))
+    stream.record(1997, 840, CAPTURE, pcm(11060))
+    assert (stream.muted, stream.lost) == (679, 60)
+    with pytest.raises(AssertionError, match="Repeated frame"):
+        stream.record(1998, 840, CAPTURE, pcm(11060))

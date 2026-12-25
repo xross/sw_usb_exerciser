@@ -6,7 +6,7 @@
 
 /* Stop playback TAIL microframes before capture, as an application does.
  * The device can then return every frame before its interfaces are cleared. */
-enum { UNITY = 65536, MAX_STREAMS = 32, TAIL = 80 };
+enum { UNITY = 65536, MAX_RATES = 32, MAX_STREAMS = 1024, TAIL = 80 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
 static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
@@ -28,14 +28,17 @@ enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
  * 1200-microframe windows. */
 enum { GAP_SWEEP = 129, GAP_PERIOD = 300, GAP_START = 160, GAP_TOTAL = 128 * 129 / 2 };
 enum { FB_GAP_PERIOD = 1200, FB_SWEEP_SECONDS = 20, SWEEP_SECONDS = 5 };
+/* skip, at and count give the sweep or the first omission. gap_at and
+ * gap_count give the omission of each endpoint. With end set, an omission
+ * can continue to the end of the stream. */
 static struct {
-    unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime;
+    unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime, end;
+    unsigned gap_at[4], gap_count[4];
 } plan;
 
 static unsigned omitted(unsigned ep)
 {
-    if (ep != plan.skip) return 0;
-    return plan.count == GAP_SWEEP ? GAP_TOTAL : plan.count;
+    return plan.gap_count[ep] == GAP_SWEEP ? GAP_TOTAL : plan.gap_count[ep];
 }
 
 /* Derive each position from the service index. Completion order and missed
@@ -83,12 +86,12 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
     unsigned align = endpoint == FEEDBACK ? -plan.start & (FB_PERIOD - 1u) : 0;
     unsigned index = s->count * period;
-    if (endpoint == plan.skip && plan.count == GAP_SWEEP) {
+    if (plan.gap_count[endpoint] == GAP_SWEEP) {
         unsigned window = endpoint == FEEDBACK ? FB_GAP_PERIOD : GAP_PERIOD;
         index = s->count ? s->target - plan.start - align + period : 0;
         if (index % window == GAP_START && index / window < 128)
             index += period * (index / window + 1);
-    } else if (index >= plan.at) index += period * omitted(endpoint);
+    } else if (index >= plan.gap_at[endpoint]) index += period * plan.gap_count[endpoint];
     index += align;
     s->target = plan.start + index;
     unsigned us = position(endpoint, index);
@@ -135,17 +138,19 @@ static void check_frame(const uint32_t *data, unsigned tick)
         return;
     }
     /* Only the named fault may break continuity, and only for 5 ms after
-     * polling resumes. All eight channel tags and frame numbers must agree. */
-    if (plan.recover && tick >= gap_index && tick < gap_index + gap_length + 40) {
-        if (plan.skip == PLAYBACK && !data[0]) {
+     * polling resumes. All eight channel tags and frame numbers must agree.
+     * An omission at the end of a stream has no limit: the device can keep
+     * frames that it did not play or send. */
+    if (plan.recover && tick >= gap_index && (plan.end || tick < gap_index + gap_length + 40)) {
+        if ((plan.gap_count[PLAYBACK] || plan.end) && !data[0]) {
             for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
             ++muted;
             recovery_tick = tick + 1;
             return;
         }
-        if (plan.skip == CAPTURE && data[0]) {
+        if ((plan.gap_count[CAPTURE] || plan.end) && data[0]) {
             unsigned gap = ((data[0] >> 8) - checked - lost) & 0x1ffff;
-            if (gap && gap + gap_lost <= (gap_length + 32) * MAX_FRAMES) {
+            if (gap && (plan.end ? gap < 65536 : gap + gap_lost <= (gap_length + 32) * MAX_FRAMES)) {
                 lost += gap;
                 gap_lost += gap;
                 recovery_tick = tick;
@@ -164,12 +169,21 @@ static void reset_signal(unsigned rate)
     lost = muted = recovery_tick = gap_lost = 0;
     gap_index = plan.at;
     gap_length = plan.count == GAP_SWEEP ? 1 : plan.count;
+    if (plan.count != GAP_SWEEP && plan.gap_count[PLAYBACK] && plan.gap_count[CAPTURE]) {
+        /* One window, from the first start to the last end. */
+        unsigned out_end = plan.gap_at[PLAYBACK] + plan.gap_count[PLAYBACK];
+        unsigned in_end = plan.gap_at[CAPTURE] + plan.gap_count[CAPTURE];
+        gap_index = plan.gap_at[plan.gap_at[PLAYBACK] < plan.gap_at[CAPTURE] ? PLAYBACK : CAPTURE];
+        gap_length = (out_end > in_end ? out_end : in_end) - gap_index;
+    }
 }
 
 static int check_signal(unsigned rate)
 {
     printf("Loopback frames %u startup silence %u trailing silence %u mismatched samples %u\n",
            checked, silence, trailing, mismatches);
+    /* With an omission at the end, the last frames need not return. */
+    int incomplete = plan.end ? checked + lost > final_frame : checked + lost != final_frame;
     if (checked + lost != final_frame)
         printf("Returned %u of %u playback frames\n", checked + lost, final_frame);
     if (plan.recover)
@@ -179,7 +193,7 @@ static int check_signal(unsigned rate)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
     /* Allow 10 ms to prime. Every transmitted frame must return. */
-    return mismatches || silence > rate / 100 || !checked || checked + lost != final_frame;
+    return mismatches || silence > rate / 100 || !checked || incomplete;
 }
 
 static void playback_complete(unsigned frames)
@@ -260,11 +274,10 @@ static void report(const char *name, const Statistics *s)
            name, s->count, s->first, s->last, s->gaps, s->errors, s->first_error);
 }
 
-static int stream(const Audio *audio, unsigned seconds)
+static int stream(const Audio *audio, unsigned packets)
 {
     static const Statistics empty = {0, 0, 0, 0, 0, 0, 0};
     Statistics out = empty, in = empty, fb = empty;
-    const unsigned packets = MICROFRAMES * seconds;
     const unsigned in_packets = packets - omitted(CAPTURE);
     const unsigned out_packets = packets - omitted(PLAYBACK) - TAIL;
     const unsigned rate = audio->rate;
@@ -365,8 +378,8 @@ static int stream(const Audio *audio, unsigned seconds)
     if (status) return status;
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
-           abs((int)received - (int)(seconds * rate - omitted(CAPTURE) * rate / MICROFRAMES)) > (int)(packets / 100) ||
-           abs((int)sent - (int)(seconds * rate - (omitted(PLAYBACK) + TAIL) * rate / MICROFRAMES)) > (int)(packets / 100);
+           abs((int)received - (int)((unsigned long long)(packets - omitted(CAPTURE)) * rate / MICROFRAMES)) > (int)(packets / 100) ||
+           abs((int)sent - (int)((unsigned long long)(packets - omitted(PLAYBACK) - TAIL) * rate / MICROFRAMES)) > (int)(packets / 100);
 }
 
 static unsigned argument(const char *arg)
@@ -379,48 +392,75 @@ static unsigned argument(const char *arg)
     return value;
 }
 
+/* An omission ends 10 ms before playback stops, or with end set it can
+ * continue until its endpoint stops. */
+static int valid_gap(unsigned ep, unsigned at, unsigned count, unsigned packets)
+{
+    unsigned period = ep == FEEDBACK ? FB_PERIOD : 1;
+    unsigned limit = packets - 80 - TAIL;
+    if (plan.end) limit = packets - (ep == PLAYBACK ? TAIL : 0);
+    return ep >= PLAYBACK && ep <= FEEDBACK && count >= 1 && count <= 128 &&
+           (at >= 80 || (!at && ep == CAPTURE)) && at % period == 0 &&
+           at <= packets && at + count * period <= limit && !(plan.end && ep == FEEDBACK);
+}
+
 void exercise(chanend c_out[2], chanend c_in[3])
 {
-    /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile. */
+    /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile.
+     * Arguments: stream length in ms, repeats of the rate list, an optional
+     * schedule ("timed" and 15 values), then up to 32 sample rates. */
     static char *argv[256];
     int argc = _get_cmdline(argv, sizeof(argv));
-    unsigned seconds = 2, count = 1;
-    unsigned rates[MAX_STREAMS] = {48000};
-    int first_rate = 2;
-    if (argc > 2 && !strcmp(argv[2], "timed")) first_rate = 14;
-    if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_STREAMS + first_rate) {
-        puts("FAIL: expected seconds and up to 32 sample rates");
+    unsigned ms = 2000, repeat = 1, count = 1;
+    unsigned rates[MAX_RATES] = {48000};
+    int first_rate = 3;
+    if (argc > 3 && !strcmp(argv[3], "timed")) first_rate = 19;
+    if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_RATES + first_rate) {
+        puts("FAIL: expected stream length, repeats and up to 32 sample rates");
         exit(1);
     }
-    if (argc >= 3) {
-        seconds = argument(argv[1]);
+    if (argc > first_rate) {
+        ms = argument(argv[1]);
+        repeat = argument(argv[2]);
         count = argc - first_rate;
         for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + first_rate]);
     }
-    if (first_rate == 14) {
+    if (ms < 100 || ms > 600000 || !repeat || repeat > MAX_STREAMS || count * repeat > MAX_STREAMS) {
+        puts("FAIL: unsupported stream length or number of streams");
+        exit(1);
+    }
+    const unsigned packets = ms * (MICROFRAMES / 1000);
+    if (first_rate == 19) {
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep)
-            plan.offset[ep] = argument(argv[ep + 2]);
-        plan.jitter = argument(argv[6]);
-        plan.skip = argument(argv[7]);
-        plan.at = argument(argv[8]);
-        plan.profile = argument(argv[9]);
-        plan.seed = argument(argv[10]);
-        plan.count = argument(argv[11]);
-        plan.recover = argument(argv[12]);
-        plan.prime = argument(argv[13]);
+            plan.offset[ep] = argument(argv[ep + 3]);
+        plan.jitter = argument(argv[7]);
+        plan.skip = argument(argv[8]);
+        plan.at = argument(argv[9]);
+        plan.profile = argument(argv[10]);
+        plan.seed = argument(argv[11]);
+        plan.count = argument(argv[12]);
+        plan.recover = argument(argv[13]);
+        plan.prime = argument(argv[14]);
+        unsigned skip2 = argument(argv[15]), at2 = argument(argv[16]), count2 = argument(argv[17]);
+        plan.end = argument(argv[18]);
+        int sweep = plan.count == GAP_SWEEP;
         int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
                     (plan.prime == 0 || plan.prime == 80) &&
                     (!plan.profile || !plan.jitter) && plan.jitter <= 40 && plan.skip <= FEEDBACK &&
-                    /* Feedback omission must not disturb the audio at all. */
-                    (plan.count <= 128 || (plan.count == GAP_SWEEP && plan.at == GAP_START &&
-                     (plan.skip == FEEDBACK ? !plan.recover && seconds == FB_SWEEP_SECONDS
-                                            : plan.recover && seconds == SWEEP_SECONDS))) &&
-                    !!plan.count == !!plan.skip && plan.recover <= 1 &&
-                    (!plan.recover || plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
-                    (plan.at >= 80 || (!plan.at && (!plan.skip || plan.skip == CAPTURE))) &&
-                    plan.at <= 4800000 && plan.at + plan.count * (plan.skip == FEEDBACK ? FB_PERIOD : 1)
-                        <= seconds * MICROFRAMES - 80 - TAIL &&
-                    (plan.skip != FEEDBACK || plan.at % FB_PERIOD == 0);
+                    plan.recover <= 1 && plan.end <= 1 && !!plan.count == !!plan.skip &&
+                    !!count2 == !!skip2 && (!skip2 || (plan.skip && skip2 != plan.skip && !sweep)) &&
+                    (!plan.end || (plan.recover && plan.skip && !sweep));
+        if (valid && sweep)
+            /* Feedback omission must not disturb the audio at all. */
+            valid = plan.at == GAP_START &&
+                    (plan.skip == FEEDBACK ? !plan.recover && ms == FB_SWEEP_SECONDS * 1000
+                                           : plan.recover && ms == SWEEP_SECONDS * 1000);
+        else if (valid && plan.skip)
+            valid = valid_gap(plan.skip, plan.at, plan.count, packets) &&
+                    (!skip2 || valid_gap(skip2, at2, count2, packets));
+        if (valid && plan.recover)
+            valid = (plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
+                    (!skip2 || skip2 == CAPTURE || skip2 == PLAYBACK);
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
             unsigned us = plan.offset[ep];
             if (us < 8 + plan.jitter || us > (ep == FEEDBACK ? 112u : 96u) - plan.jitter) valid = 0;
@@ -433,12 +473,21 @@ void exercise(chanend c_out[2], chanend c_in[3])
             puts("FAIL: invalid ISO schedule");
             exit(1);
         }
+        /* Endpoints without an omission keep a count of zero. */
+        for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) plan.gap_at[ep] = ~0u;
+        if (plan.skip) {
+            plan.gap_at[plan.skip] = plan.at;
+            plan.gap_count[plan.skip] = plan.count;
+        }
+        if (skip2) {
+            plan.gap_at[skip2] = at2;
+            plan.gap_count[skip2] = count2;
+        }
     }
     for (unsigned i = 0; i < count; ++i) {
         unsigned r = rates[i];
-        if (!seconds || seconds > 600 ||
-            (r != 44100 && r != 48000 && r != 88200 && r != 96000 && r != 176400 && r != 192000)) {
-            puts("FAIL: unsupported duration or sample rate");
+        if (r != 44100 && r != 48000 && r != 88200 && r != 96000 && r != 176400 && r != 192000) {
+            puts("FAIL: unsupported sample rate");
             exit(1);
         }
     }
@@ -458,14 +507,15 @@ void exercise(chanend c_out[2], chanend c_in[3])
         printf("FAIL: UAC2 init %d\n", status);
         exit(1);
     }
-    for (unsigned i = 0; i < count; ++i) {
-        printf("Stream %u: %u Hz for %u s\n", i + 1, rates[i], seconds);
-        status = audio_start(&audio, &host, rates[i]);
+    for (unsigned i = 0; i < count * repeat; ++i) {
+        unsigned rate = rates[i % count];
+        printf("Stream %u: %u Hz for %u ms\n", i + 1, rate, ms);
+        status = audio_start(&audio, &host, rate);
         if (status != XUH_OK) {
             printf("FAIL: UAC2 start %d\n", status);
             exit(1);
         }
-        int result = stream(&audio, seconds);
+        int result = stream(&audio, packets);
         status = audio_stop(&audio, &host);
         if (result || status != XUH_OK) {
             printf("FAIL: UAC2 stream %d stop %d\n", result, status);
@@ -477,6 +527,6 @@ void exercise(chanend c_out[2], chanend c_in[3])
 #else
     const char *mode = "duplex";
 #endif
-    printf("PASS: UAC2 %s %u Hz, %u streams, %u s each\n", mode, rates[0], count, seconds);
+    printf("PASS: UAC2 %s %u Hz, %u streams, %u ms each\n", mode, rates[0], count * repeat, ms);
     exit(0);
 }

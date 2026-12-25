@@ -74,8 +74,10 @@ Rate changes and restarts
 =========================
 
 The default is one two-second stream at 48000 Hz. Use ``XUH_AUDIO_RATES``
-to select up to 32 streams, in order. Set ``XUH_AUDIO_SECONDS`` to the
-duration of each stream (1 to 600 whole seconds). Both modes use the same
+to select up to 32 streams, in order. ``XUH_AUDIO_REPEAT`` runs that list
+of rates again, for up to 1024 streams in one enumeration. Set
+``XUH_AUDIO_SECONDS`` to the duration of each stream (0.1 to 600 seconds,
+in whole milliseconds). Both modes use the same
 arguments. No rebuild is necessary to change the sequence. For example,
 with the loopback images and both boards reserved::
 
@@ -90,7 +92,8 @@ once and sets the clock before the first stream. Between streams it
 stops both interfaces. A repeated rate tests a restart without a clock
 write. A new rate changes the clock while both interfaces are idle.
 The host reads the clock back before each start. Pyxrun passes the
-duration followed by the rates as application arguments. Its timeout
+duration in milliseconds, the repeat count and the rates as application
+arguments. Its timeout
 allows 15 seconds for startup and one extra second per stream.
 
 For a separate enumeration at each rate, run each test independently::
@@ -202,6 +205,24 @@ The exception window starts at the requested gap and ends 40 microframes
 and USB service throughout. It reports observed loss and silence; it
 does not infer an internal FIFO state from USB packets alone. Unset all
 ``XUH_AUDIO_*`` options except mode, rates and duration for a normal run.
+
+To omit transactions on two endpoints in one stream, join two omissions
+with ``+``. The two omissions share one exception window, from the first
+omitted microframe to 5 ms after the last one. The limit of lost frames
+comes from the IN gap and the limit of silence from the OUT gap::
+
+    XUH_AUDIO_SKIP=IN:4000:64+OUT:4024:16 python -m pytest -vs tests/test_uac2.py
+
+``XUH_AUDIO_END=1`` lets an IN or OUT omission continue up to the last
+transaction of its endpoint. Use it to stop a stream during a gap or
+immediately after one, and to check the stream that follows. From the
+first omitted microframe to the end of the stream, silence and lost frames
+have no limit and the last playback frames need not return. Each returned
+frame must still be correct and in order. This example runs four streams
+of 250 ms in which capture stops 8 ms early::
+
+    export XUH_AUDIO_RATES=48000,48000,48000,48000 XUH_AUDIO_SECONDS=0.25
+    XUH_AUDIO_END=1 XUH_AUDIO_SKIP=IN:1936:64 python -m pytest -vs tests/test_uac2.py
 
 Sweep all 128 gap lengths
 -------------------------
@@ -340,6 +361,7 @@ supply the original settings, for example::
 
     python tests/report.py /path/to/run --seconds 1 --rates 44100,48000 --order extreme
     python tests/report.py /path/to/run --seconds 1 --order IN:14,FB:42,OUT:70 --skip OUT:4000:16 --recovery
+    python tests/report.py /path/to/run --seconds 0.25 --rates 44100,48000 --repeat 15
 
 The optional read-only catalogue binds only to the loopback interface.
 It lists completed sessions, filters by result or text and serves a ZIP
