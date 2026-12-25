@@ -406,6 +406,16 @@ window the checks are strict.
    short gap can cause no silence, because the playback FIFO contains
    sufficient frames.
 
+   Known intermittent failure at 48 kHz: the device does not return the
+   playback FIFO to its usual level after a gap that does not empty it
+   (:need:`S_LATENCY`). Gap 3 empties the FIFO, and the device fills it to
+   five packets again. Gap 4 then removes four packets and causes no
+   silence, thus the stream continues with less than one packet in the
+   FIFO. Usually this is sufficient until gap 5, which then causes 54
+   silent frames. In 1 of 59 sessions the FIFO became empty 18 ms after
+   gap 4, and the device played 24 silent frames outside the recovery
+   window. The test is correct to fail in this condition.
+
 .. test-spec:: Sweep of 1 to 128 missed feedback transactions
    :id: S_FB_SWEEP
    :status: implemented
