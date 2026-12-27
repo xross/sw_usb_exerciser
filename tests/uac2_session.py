@@ -13,7 +13,7 @@ history = []
 
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
-        recovery=0, prime=0, keep_trace=True, repeat=1, end=0):
+        recovery=0, prime=0, keep_trace=True, repeat=1, end=0, split=None):
     """The caller reserves both adapters and supplies the two images.
 
     The host runs the list of rates ``repeat`` times in one enumeration.
@@ -24,10 +24,10 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     device = os.environ["XUH_DEVICE_ADAPTER"]
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {44100, 48000, 88200, 96000, 176400, 192000}
-    assert order or not (jitter or skip), "Set a schedule for jitter or missed transactions"
+    assert order or not (jitter or skip or split), "Set a schedule for jitter, missed transactions or split interfaces"
     assert recovery in (0, 1) and (not recovery or (skip and mode == "loopback" and "BEAGLE_SERIAL" in os.environ))
     assert order or not prime
-    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime, end) if order else None
+    schedule = Schedule(order, jitter, skip, seconds, seed, recovery, prime, end, split) if order else None
     args = schedule.arguments() if schedule else []
     ms = microframes(seconds) // 8
     base, rates = rates, rates * repeat
@@ -46,7 +46,7 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
                           until=marker)
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
-    config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe))
+    config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split)
     trace = tmp_path / "beagle.tsv"
     error = None
     try:

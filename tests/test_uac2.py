@@ -16,4 +16,5 @@ def test_uac2(tmp_path):
                      recovery=int(env.get("XUH_AUDIO_RECOVERY", "0")),
                      prime=int(env.get("XUH_AUDIO_PRIME", "0")),
                      repeat=int(env.get("XUH_AUDIO_REPEAT", "1")),
-                     end=int(env.get("XUH_AUDIO_END", "0")))
+                     end=int(env.get("XUH_AUDIO_END", "0")),
+                     split=env.get("XUH_AUDIO_SPLIT"))

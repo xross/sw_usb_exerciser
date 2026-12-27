@@ -241,7 +241,7 @@ def test_two_omissions_check_each_endpoint():
     # One recovery window, from the first start to the last end.
     assert plan.window(100) == (80, 16)
     assert plan.arguments()[5:7] == [2, 80] and plan.arguments()[9] == 16
-    assert plan.arguments()[12:] == [1, 88, 4, 0]
+    assert plan.arguments()[12:16] == [1, 88, 4, 0]
     with pytest.raises(AssertionError, match="Duplicate"):
         Schedule("IN:14,FB:42,OUT:70", 0, "IN:80:16+IN:120:4", 1, recovery=True)
 
@@ -322,3 +322,87 @@ def test_omission_at_the_end_keeps_the_order_of_frames():
     assert (stream.muted, stream.lost) == (679, 60)
     with pytest.raises(AssertionError, match="Repeated frame"):
         stream.record(1998, 840, CAPTURE, pcm(11060))
+
+
+@spec("S_CHK_SCHED")
+def test_independent_interfaces_check_each_window():
+    # Capture is active for the stream. Playback and feedback are active from 800 to 7200.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="IN:0-8000,OUT:800-7200")
+    assert plan.interface_events() == [(CAPTURE, 1), (PLAYBACK, 1), (PLAYBACK, 0), (CAPTURE, 0)]
+    plan.check(CAPTURE, 0, 19, 19, 840)
+    plan.check(PLAYBACK, 0, 19, 19 + 800, 4200)
+    with pytest.raises(AssertionError, match="expected microframe 800"):
+        plan.check(PLAYBACK, 0, 19, 19 + 799, 4200)
+    # The stream starts at microframe 19, thus the first poll after 819 is at 824.
+    plan.check(FEEDBACK, 0, 19, 824, 2520)
+    assert plan.planned(PLAYBACK, 19, 19, 800) and not plan.planned(PLAYBACK, 19, 19, 799)
+    assert plan.arguments()[-4:] == [0, 8000, 800, 7200]
+    stream = AudioStream(48000, True, plan, 1)
+    assert stream.packets == {PLAYBACK: 6400, CAPTURE: 8000, FEEDBACK: 800}
+    assert stream.silence_limit == 480 + 800 * 7 and not stream.first_free and not stream.open_end
+    # The other orders of the four requests.
+    for split, events in [
+            ("OUT:0-7200,IN:800-8000", [(PLAYBACK, 1), (CAPTURE, 1), (PLAYBACK, 0), (CAPTURE, 0)]),
+            ("IN:0-4000,OUT:0-8000", [(CAPTURE, 1), (PLAYBACK, 1), (CAPTURE, 0), (PLAYBACK, 0)]),
+            ("OUT:0-6000,IN:2000-8000", [(PLAYBACK, 1), (CAPTURE, 1), (PLAYBACK, 0), (CAPTURE, 0)]),
+            ("IN:0-6000,OUT:2000-8000", [(CAPTURE, 1), (PLAYBACK, 1), (CAPTURE, 0), (PLAYBACK, 0)])]:
+        assert Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split=split).interface_events() == events
+    for split in ("IN:80-8000,OUT:800-7200", "IN:0-8000,OUT:804-7200", "IN:0-800,OUT:800-7200", "IN:0-8000,OUT:40-7200"):
+        with pytest.raises(AssertionError):
+            Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split=split)
+    with pytest.raises(AssertionError, match="without an omission"):
+        Schedule("IN:14,FB:42,OUT:70", 0, "IN:4000:8", 1, split="IN:0-8000,OUT:800-7200")
+
+
+@spec("S_CHK_BOUND")
+def test_capture_that_starts_later_begins_at_a_recent_frame():
+    def stream():
+        plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="OUT:0-7200,IN:800-8000")
+        s = AudioStream(48000, True, plan, 1)
+        s.start = 0
+        s.count[PLAYBACK] = 800
+        s.frames[PLAYBACK] = 4800
+        return s
+
+    s = stream()
+    assert s.first_free and not s.open_end and s.silence_limit == 480
+    s.record(800, 840, CAPTURE, bytes(192))
+    s.record(801, 840, CAPTURE, pcm(4740))
+    assert (s.silence, s.lost) == (6, 4740)
+    s.record(802, 840, CAPTURE, pcm(4746))
+    with pytest.raises(AssertionError, match="expected"):
+        s.record(803, 840, CAPTURE, pcm(4758))
+    # The device cannot hold more than 5 ms of audio: 280 frames at 48 kHz.
+    s = stream()
+    with pytest.raises(AssertionError, match="First frame 4500 at 800, after 4800 playback frames"):
+        s.record(800, 840, CAPTURE, pcm(4500))
+    # A frame that the host has not sent is an error.
+    s = stream()
+    with pytest.raises(AssertionError, match="IN ahead of OUT"):
+        s.record(800, 840, CAPTURE, pcm(4800))
+
+
+@spec("S_CHK_END")
+def test_capture_that_stops_first_does_not_require_the_last_frames():
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="IN:0-4000,OUT:0-8000")
+    stream = AudioStream(48000, True, plan, 1)
+    assert stream.open_end and stream.packets == {PLAYBACK: 8000, CAPTURE: 4000, FEEDBACK: 1000}
+    stream.count.update(stream.packets)
+    stream.frames.update({PLAYBACK: 48000, CAPTURE: 24000})
+    stream.silence = 50
+    stream.feedback[393216] = 1
+    for ep in stream.offsets:
+        stream.offsets[ep][840] = 1
+    stream.finish(1)
+    # Playback that stops first is not an open end: each frame must return.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="IN:0-8000,OUT:0-4000")
+    stream = AudioStream(48000, True, plan, 1)
+    assert not stream.open_end
+    stream.count.update(stream.packets)
+    stream.frames.update({PLAYBACK: 24000, CAPTURE: 48000})
+    stream.silence, stream.tail = 50, 23956
+    stream.feedback[393216] = 1
+    for ep in stream.offsets:
+        stream.offsets[ep][840] = 1
+    with pytest.raises(AssertionError, match="Returned 23994 of 24000 playback frames"):
+        stream.finish(1)

@@ -213,6 +213,22 @@ comes from the IN gap and the limit of silence from the OUT gap::
 
     XUH_AUDIO_SKIP=IN:4000:64+OUT:4024:16 python -m pytest -vs tests/test_uac2.py
 
+``XUH_AUDIO_SPLIT`` gives the microframes of the stream in which each
+interface is active. The host then sets and clears the two interfaces
+independently, each while the other has traffic. It sets an interface 3 ms
+before its first transaction and clears it 1 ms after its last one. One
+interface must start with the stream, the limits must be whole USB frames
+(multiples of 8), and the two interfaces must have 20 ms or more together.
+Feedback follows OUT. This example has capture alone for the first and the
+last 100 ms of a one-second stream::
+
+    XUH_AUDIO_SPLIT=IN:0-8000,OUT:800-7200 python -m pytest -vs tests/test_uac2.py
+
+While capture is active alone before playback, it must return silence.
+Capture that starts after playback begins at a frame that the host sent in
+the 5 ms before, and must continue in sequence. If capture stops less than
+10 ms after playback, the last playback frames need not return.
+
 ``XUH_AUDIO_END=1`` lets an IN or OUT omission continue up to the last
 transaction of its endpoint. Use it to stop a stream during a gap or
 immediately after one, and to check the stream that follows. From the

@@ -34,7 +34,14 @@ enum { FB_GAP_PERIOD = 1200, FB_SWEEP_SECONDS = 20, SWEEP_SECONDS = 5 };
 static struct {
     unsigned offset[4], jitter, skip, at, start, profile, seed, count, recover, prime, end;
     unsigned gap_at[4], gap_count[4];
+    /* The stream microframes in which each endpoint has transactions. With
+     * split set, the host sets and clears the two interfaces independently. */
+    unsigned split, first[4], last[4];
 } plan;
+
+/* Set an interface this number of microframes before its first transaction,
+ * and clear it this number after its last one. */
+enum { SPLIT_LEAD = 24, SPLIT_LAG = 8 };
 
 static unsigned omitted(unsigned ep)
 {
@@ -84,8 +91,8 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
     /* The data endpoints start on the next SOF. Only feedback has to wait
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
-    unsigned align = endpoint == FEEDBACK ? -plan.start & (FB_PERIOD - 1u) : 0;
-    unsigned index = s->count * period;
+    unsigned align = endpoint == FEEDBACK ? -(plan.start + plan.first[endpoint]) & (FB_PERIOD - 1u) : 0;
+    unsigned index = plan.first[endpoint] + s->count * period;
     if (plan.gap_count[endpoint] == GAP_SWEEP) {
         unsigned window = endpoint == FEEDBACK ? FB_GAP_PERIOD : GAP_PERIOD;
         index = s->count ? s->target - plan.start - align + period : 0;
@@ -108,6 +115,9 @@ static uint32_t sample(unsigned frame, unsigned channel)
 static unsigned checked, mismatches, silence;
 static unsigned final_frame, trailing; /* Set after the last OUT submission. */
 static unsigned lost, muted, recovery_tick, gap_lost, gap_index, gap_length;
+/* Capture that starts after playback begins at a later frame. Capture that
+ * stops before playback does not return the last frames. */
+static unsigned first_free, open_end, silence_limit;
 static unsigned first_frame, first_channel;
 static uint32_t first_expected, first_received;
 
@@ -157,6 +167,11 @@ static void check_frame(const uint32_t *data, unsigned tick)
             }
         }
     }
+    if (first_free) {
+        /* The frames before this one played while capture was not active. */
+        lost = (data[0] >> 8) & 0x1ffff;
+        first_free = 0;
+    }
     for (unsigned ch = 0; ch < CHANNELS; ++ch)
         compare(ch, sample(checked + lost, ch), data[ch]);
     ++checked;
@@ -164,9 +179,14 @@ static void check_frame(const uint32_t *data, unsigned tick)
 
 static void reset_signal(unsigned rate)
 {
-    (void)rate;
     checked = mismatches = silence = final_frame = trailing = 0;
     lost = muted = recovery_tick = gap_lost = 0;
+    /* Allow 10 ms to prime, and the time that capture is active alone. */
+    silence_limit = rate / 100;
+    first_free = plan.first[CAPTURE] > plan.first[PLAYBACK];
+    open_end = plan.split && plan.last[CAPTURE] < plan.last[PLAYBACK] + TAIL;
+    if (plan.first[PLAYBACK] > plan.first[CAPTURE])
+        silence_limit += (plan.first[PLAYBACK] - plan.first[CAPTURE]) * MAX_FRAMES;
     gap_index = plan.at;
     gap_length = plan.count == GAP_SWEEP ? 1 : plan.count;
     if (plan.count != GAP_SWEEP && plan.gap_count[PLAYBACK] && plan.gap_count[CAPTURE]) {
@@ -183,7 +203,7 @@ static int check_signal(unsigned rate)
     printf("Loopback frames %u startup silence %u trailing silence %u mismatched samples %u\n",
            checked, silence, trailing, mismatches);
     /* With an omission at the end, the last frames need not return. */
-    int incomplete = plan.end ? checked + lost > final_frame : checked + lost != final_frame;
+    int incomplete = plan.end || open_end ? checked + lost > final_frame : checked + lost != final_frame;
     if (checked + lost != final_frame)
         printf("Returned %u of %u playback frames\n", checked + lost, final_frame);
     if (plan.recover)
@@ -192,8 +212,9 @@ static int check_signal(unsigned rate)
     if (mismatches)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
-    /* Allow 10 ms to prime. Every transmitted frame must return. */
-    return mismatches || silence > rate / 100 || !checked || incomplete;
+    (void)rate;
+    /* Every transmitted frame must return. */
+    return mismatches || silence > silence_limit || !checked || incomplete;
 }
 
 static void playback_complete(unsigned frames)
@@ -274,12 +295,53 @@ static void report(const char *name, const Statistics *s)
            name, s->count, s->first, s->last, s->gaps, s->errors, s->first_error);
 }
 
-static int stream(const Audio *audio, unsigned packets)
+/* Interfaces that the host sets before the stream and clears after it. The
+ * others change during the stream, while the other interface has traffic. */
+static unsigned before_stream(void)
+{
+    return (plan.first[CAPTURE] ? 0 : AUDIO_CAPTURE) | (plan.first[PLAYBACK] ? 0 : AUDIO_PLAYBACK);
+}
+
+static unsigned after_stream(void)
+{
+    if (!plan.split) return AUDIO_BOTH;
+    unsigned in = plan.last[CAPTURE], out = plan.last[PLAYBACK];
+    return (in + 2 * SPLIT_LAG < out ? 0 : AUDIO_CAPTURE) | (out + 2 * SPLIT_LAG < in ? 0 : AUDIO_PLAYBACK);
+}
+
+typedef struct { unsigned at, endpoint, alt; } Event;
+
+static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
 {
     static const Statistics empty = {0, 0, 0, 0, 0, 0, 0};
+    static uint32_t setup[2], reply[(64 + 8) / 4];
     Statistics out = empty, in = empty, fb = empty;
-    const unsigned in_packets = packets - omitted(CAPTURE);
-    const unsigned out_packets = packets - omitted(PLAYBACK) - TAIL;
+    if (!plan.split) {
+        plan.first[CAPTURE] = plan.first[PLAYBACK] = plan.first[FEEDBACK] = 0;
+        plan.last[CAPTURE] = plan.last[FEEDBACK] = packets;
+        plan.last[PLAYBACK] = packets - TAIL;
+    }
+    const unsigned in_packets = plan.last[CAPTURE] - plan.first[CAPTURE] - omitted(CAPTURE);
+    const unsigned out_packets = plan.last[PLAYBACK] - plan.first[PLAYBACK] - omitted(PLAYBACK);
+    const unsigned fb_packets = (plan.last[FEEDBACK] - plan.first[FEEDBACK]) / FB_PERIOD - omitted(FEEDBACK);
+    /* SET_INTERFACE requests during the stream, in time order. */
+    Event events[4];
+    unsigned n_events = 0, next_event = 0;
+    enum { IDLE, SETUP, STATUS } control = IDLE;
+    unsigned ready = before_stream();
+    for (unsigned ep = PLAYBACK; ep <= CAPTURE; ++ep) {
+        unsigned bit = ep == CAPTURE ? AUDIO_CAPTURE : AUDIO_PLAYBACK;
+        if (!(before_stream() & bit))
+            events[n_events++] = (Event){plan.first[ep] - SPLIT_LEAD, ep, 1};
+        if (!(after_stream() & bit))
+            events[n_events++] = (Event){plan.last[ep] + SPLIT_LAG, ep, 0};
+    }
+    for (unsigned i = 1; i < n_events; ++i)
+        for (unsigned j = i; j && events[j].at < events[j - 1].at; --j) {
+            Event swap = events[j];
+            events[j] = events[j - 1];
+            events[j - 1] = swap;
+        }
     const unsigned rate = audio->rate;
     const unsigned min_frames = (rate - 1) / MICROFRAMES;
     const unsigned max_frames = rate / MICROFRAMES + 1;
@@ -297,6 +359,32 @@ static int stream(const Audio *audio, unsigned packets)
     /* Each slot has its own lifetime. On submission failure drain any other
      * packets before switching the interfaces back to zero bandwidth. */
     do {
+        /* The other interface continues to stream during this request. */
+        if (control == IDLE && !status && next_event < n_events &&
+                (int)(XUH_GetNextTick() - plan.start - events[next_event].at) >= 0) {
+            const Event *e = &events[next_event];
+            unsigned interface = e->endpoint == CAPTURE ? audio->capture : audio->playback;
+            setup[0] = 0x01 | 11 << 8 | e->alt << 16;  /* SET_INTERFACE */
+            setup[1] = interface;
+            status = XUH_SubmitSetup(host->ep0Out, (uint8_t *)setup);
+            if (!status) control = SETUP;
+        } else if (control == SETUP) {
+            int n = XUH_PollTransfer(host->ep0Out);
+            if (n != XUH_XFER_PENDING) {
+                control = IDLE;
+                if (n < 0) status = n;
+                else if (!(status = XUH_SubmitIn(host->ep0In, (uint8_t *)reply))) control = STATUS;
+            }
+        } else if (control == STATUS) {
+            int n = XUH_PollTransfer(host->ep0In);
+            if (n != XUH_XFER_PENDING) {
+                const Event *e = &events[next_event++];
+                unsigned bit = e->endpoint == CAPTURE ? AUDIO_CAPTURE : AUDIO_PLAYBACK;
+                control = IDLE;
+                if (n) status = n < 0 ? n : XUH_XFER_ERR_PROTOCOL;
+                ready = e->alt ? ready | bit : ready & ~bit;
+            }
+        }
         if (active_fb) {
             int n = XUH_PollTransfer(audio->feedback);
             if (n != XUH_XFER_PENDING) {
@@ -347,7 +435,7 @@ static int stream(const Audio *audio, unsigned packets)
                 }
             }
         }
-        if (!status && !active_out && out.count < out_packets) {
+        if (!status && !active_out && out.count < out_packets && (ready & AUDIO_PLAYBACK)) {
             /* HS explicit feedback is 16.16 sample frames per microframe. */
             fraction += speed;
             unsigned frames = fraction >> 16;
@@ -360,15 +448,15 @@ static int stream(const Audio *audio, unsigned packets)
             if (active_out) sent += frames;
             if (active_out && out.count + 1 == out_packets) playback_complete(sent);
         }
-        if (!status && !active_in && !in.count) {
+        if (!status && !active_in && !in.count && (ready & AUDIO_CAPTURE)) {
             status = submit(&in, CAPTURE, audio->in, capture[0], 0);
             active_in = !status;
         }
-        if (!status && !active_fb && fb.count < packets / FB_PERIOD - omitted(FEEDBACK)) {
+        if (!status && !active_fb && fb.count < fb_packets && (ready & AUDIO_PLAYBACK)) {
             status = submit(&fb, FEEDBACK, audio->feedback, feedback, 0);
             active_fb = !status;
         }
-    } while (active_in || active_out || active_fb);
+    } while (active_in || active_out || active_fb || control != IDLE || (!status && next_event < n_events));
 
     report("OUT", &out);
     report("IN", &in);
@@ -378,8 +466,8 @@ static int stream(const Audio *audio, unsigned packets)
     if (status) return status;
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
-           abs((int)received - (int)((unsigned long long)(packets - omitted(CAPTURE)) * rate / MICROFRAMES)) > (int)(packets / 100) ||
-           abs((int)sent - (int)((unsigned long long)(packets - omitted(PLAYBACK) - TAIL) * rate / MICROFRAMES)) > (int)(packets / 100);
+           abs((int)received - (int)((unsigned long long)in_packets * rate / MICROFRAMES)) > (int)(packets / 100) ||
+           abs((int)sent - (int)((unsigned long long)out_packets * rate / MICROFRAMES)) > (int)(packets / 100);
 }
 
 static unsigned argument(const char *arg)
@@ -408,13 +496,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
 {
     /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile.
      * Arguments: stream length in ms, repeats of the rate list, an optional
-     * schedule ("timed" and 15 values), then up to 32 sample rates. */
+     * schedule ("timed" and 19 values), then up to 32 sample rates. */
     static char *argv[256];
     int argc = _get_cmdline(argv, sizeof(argv));
     unsigned ms = 2000, repeat = 1, count = 1;
     unsigned rates[MAX_RATES] = {48000};
     int first_rate = 3;
-    if (argc > 3 && !strcmp(argv[3], "timed")) first_rate = 19;
+    if (argc > 3 && !strcmp(argv[3], "timed")) first_rate = 23;
     if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_RATES + first_rate) {
         puts("FAIL: expected stream length, repeats and up to 32 sample rates");
         exit(1);
@@ -430,7 +518,7 @@ void exercise(chanend c_out[2], chanend c_in[3])
         exit(1);
     }
     const unsigned packets = ms * (MICROFRAMES / 1000);
-    if (first_rate == 19) {
+    if (first_rate == 23) {
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep)
             plan.offset[ep] = argument(argv[ep + 3]);
         plan.jitter = argument(argv[7]);
@@ -443,6 +531,11 @@ void exercise(chanend c_out[2], chanend c_in[3])
         plan.prime = argument(argv[14]);
         unsigned skip2 = argument(argv[15]), at2 = argument(argv[16]), count2 = argument(argv[17]);
         plan.end = argument(argv[18]);
+        plan.first[CAPTURE] = argument(argv[19]);
+        plan.last[CAPTURE] = argument(argv[20]);
+        plan.first[PLAYBACK] = plan.first[FEEDBACK] = argument(argv[21]);
+        plan.last[PLAYBACK] = plan.last[FEEDBACK] = argument(argv[22]);
+        plan.split = plan.last[CAPTURE] || plan.last[PLAYBACK];
         int sweep = plan.count == GAP_SWEEP;
         int valid = plan.profile <= SWEEP && plan.seed <= 1000000 &&
                     (plan.prime == 0 || plan.prime == 80) &&
@@ -461,6 +554,15 @@ void exercise(chanend c_out[2], chanend c_in[3])
         if (valid && plan.recover)
             valid = (plan.skip == CAPTURE || plan.skip == PLAYBACK) &&
                     (!skip2 || skip2 == CAPTURE || skip2 == PLAYBACK);
+        if (valid && plan.split) {
+            /* One interface starts with the stream. The two have 20 ms or more
+             * together, and no omission. All limits are whole USB frames. */
+            unsigned a = plan.first[CAPTURE], b = plan.last[CAPTURE];
+            unsigned c = plan.first[PLAYBACK], d = plan.last[PLAYBACK];
+            valid = !plan.skip && !(a && c) && !((a | b | c | d) & (FB_PERIOD - 1)) &&
+                    b <= packets && d <= packets && (!a || a >= 80) && (!c || c >= 80) &&
+                    (a > c ? a : c) + 160 <= (b < d ? b : d);
+        }
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
             unsigned us = plan.offset[ep];
             if (us < 8 + plan.jitter || us > (ep == FEEDBACK ? 112u : 96u) - plan.jitter) valid = 0;
@@ -510,13 +612,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
     for (unsigned i = 0; i < count * repeat; ++i) {
         unsigned rate = rates[i % count];
         printf("Stream %u: %u Hz for %u ms\n", i + 1, rate, ms);
-        status = audio_start(&audio, &host, rate);
+        status = audio_start(&audio, &host, rate, before_stream());
         if (status != XUH_OK) {
             printf("FAIL: UAC2 start %d\n", status);
             exit(1);
         }
-        int result = stream(&audio, packets);
-        status = audio_stop(&audio, &host);
+        int result = stream(&audio, &host, packets);
+        status = audio_stop(&audio, &host, after_stream());
         if (result || status != XUH_OK) {
             printf("FAIL: UAC2 stream %d stop %d\n", result, status);
             exit(1);

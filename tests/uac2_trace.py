@@ -25,16 +25,41 @@ class Schedule:
     omissions on different endpoints joined by ``+``. With ``end`` an omission
     can continue to the end of the stream, and capture has no limit for
     silence or lost frames after the omission starts.
+
+    ``split`` gives the microframes in which each interface is active, such
+    as ``IN:0-8000,OUT:800-7200``. The host then sets and clears the two
+    interfaces independently, each while the other has traffic.
     """
+
+    # The host sets an interface this number of microframes before its first
+    # transaction, and clears it this number after its last one.
+    LEAD, LAG = 24, 8
 
     endpoints = {"OUT": PLAYBACK, "IN": CAPTURE, "FB": FEEDBACK}
 
     profiles = ("fixed", "extreme", "move-in", "move-out", "move-fb", "random", "sweep")
 
-    def __init__(self, order, jitter, skip, seconds, seed=1, recovery=False, prime=0, end=False):
+    def __init__(self, order, jitter, skip, seconds, seed=1, recovery=False, prime=0, end=False, split=None):
         assert prime in (0, 80)
         self.end = bool(end)
         self.total = microframes(seconds)
+        # First microframe of each endpoint, and the one after its last.
+        self.first = {ep: 0 for ep in PERIOD}
+        self.last = {CAPTURE: self.total, PLAYBACK: self.total - TAIL, FEEDBACK: self.total}
+        self.split = bool(split)
+        if split:
+            assert not skip and not recovery, "Use independent interfaces without an omission"
+            for item in split.split(","):
+                name, window = item.split(":")
+                ep = self.endpoints[name.strip().upper()]
+                assert ep != FEEDBACK, "Feedback follows OUT"
+                self.first[ep], self.last[ep] = map(int, window.split("-"))
+            self.first[FEEDBACK], self.last[FEEDBACK] = self.first[PLAYBACK], self.last[PLAYBACK]
+            limits = [self.first[CAPTURE], self.last[CAPTURE], self.first[PLAYBACK], self.last[PLAYBACK]]
+            assert all(x % 8 == 0 and 0 <= x <= self.total for x in limits), "Use whole USB frames in the stream"
+            assert min(self.first.values()) == 0, "One interface starts with the stream"
+            assert all(x == 0 or x >= 80 for x in self.first.values())
+            assert max(self.first.values()) + 160 <= min(self.last.values()), "Give the two interfaces 20 ms together"
         self.prime = prime
         self.profile = order.lower() if order.lower() in self.profiles[1:] else "fixed"
         self.seed = seed
@@ -110,7 +135,27 @@ class Schedule:
             return sum(self.gaps.values()) if self.skip == ep else 0
         return self.omissions.get(ep, (0, 0))[1]
 
+    def before_stream(self):
+        """The interfaces that the host sets before the first transaction."""
+        return [ep for ep in (CAPTURE, PLAYBACK) if not self.first[ep]]
+
+    def after_stream(self):
+        """The interfaces that the host clears after the last transaction."""
+        if not self.split:
+            return [PLAYBACK, CAPTURE]
+        other = {PLAYBACK: CAPTURE, CAPTURE: PLAYBACK}
+        return [ep for ep in (PLAYBACK, CAPTURE) if self.last[ep] + 2 * self.LAG >= self.last[other[ep]]]
+
+    def interface_events(self):
+        """SET_INTERFACE requests in a stream, in order: (endpoint, alternate setting)."""
+        during = [(self.first[ep] - self.LEAD, ep, 1) for ep in (PLAYBACK, CAPTURE) if ep not in self.before_stream()]
+        during += [(self.last[ep] + self.LAG, ep, 0) for ep in (PLAYBACK, CAPTURE) if ep not in self.after_stream()]
+        return ([(ep, 1) for ep in self.before_stream()] + [(ep, alt) for _, ep, alt in sorted(during)]
+                + [(ep, 0) for ep in self.after_stream()])
+
     def planned(self, ep, start, first, missing):
+        if self.first[ep] and first + missing * PERIOD[ep] - start == self.first[ep] + -(start + self.first[ep]) % PERIOD[ep]:
+            return True  # The interface starts later than the stream.
         index = first - start - (-start % PERIOD[ep])
         if self.sweep:
             return ep == self.skip and self.gaps.get(index) == missing
@@ -140,7 +185,9 @@ class Schedule:
         return ["timed", *(self.offsets[ep] for ep in PERIOD), self.jitter,
                 number(self.skip), self.at,
                 self.profiles.index(self.profile), self.seed, self.count, int(self.recovery), self.prime,
-                number(second), at2, count2, int(self.end)]
+                number(second), at2, count2, int(self.end),
+                *([self.first[CAPTURE], self.last[CAPTURE], self.first[PLAYBACK], self.last[PLAYBACK]]
+                  if self.split else [0, 0, 0, 0])]
 
     def position(self, ep, index):
         if index < self.prime:
@@ -174,13 +221,13 @@ class Schedule:
 
     def check(self, ep, count, start, tick, offset):
         index = tick - start
-        due = count * PERIOD[ep]
+        due = self.first[ep] + count * PERIOD[ep]
         if self.sweep and ep == self.skip:
             n = bisect_right(self.before, count)
             due += n * (n + 1) // 2 * PERIOD[ep]
         elif ep in self.omissions and due >= self.omissions[ep][0]:
             due += self.omissions[ep][1] * PERIOD[ep]
-        due += -start % PERIOD[ep]
+        due += -(start + self.first[ep]) % PERIOD[ep]
         assert index == due, f"EP {ep:02x}: expected microframe {due}, got {index}"
         target = self.position(ep, index)
         assert abs(offset - target * 60) <= 30, (
@@ -217,8 +264,24 @@ class AudioStream:
     def __init__(self, rate, loopback, schedule=None, seconds=None):
         self.rate = rate
         # Number of OUT packets in a complete stream, if known.
-        self.playback_packets = seconds and (
-            microframes(seconds) - TAIL - (schedule.omitted(PLAYBACK) if schedule else 0))
+        self.packets = None
+        if seconds:
+            total = microframes(seconds)
+            first = schedule.first if schedule else {ep: 0 for ep in PERIOD}
+            last = schedule.last if schedule else {CAPTURE: total, PLAYBACK: total - TAIL, FEEDBACK: total}
+            # Transactions of each endpoint in a complete stream.
+            self.packets = {ep: (last[ep] - first[ep]) // PERIOD[ep] - (schedule.omitted(ep) if schedule else 0)
+                            for ep in PERIOD}
+        self.playback_packets = self.packets and self.packets[PLAYBACK]
+        split = schedule and schedule.split
+        # Capture that starts after playback begins at a later frame. Capture
+        # that stops before playback does not return the last frames.
+        self.first_free = bool(split and schedule.first[CAPTURE] > schedule.first[PLAYBACK])
+        self.open_end = bool(split and schedule.last[CAPTURE] < schedule.last[PLAYBACK] + TAIL)
+        # Allow 10 ms to prime, and the time that capture is active alone.
+        self.silence_limit = rate // 100
+        if split and schedule.first[PLAYBACK] > schedule.first[CAPTURE]:
+            self.silence_limit += (schedule.first[PLAYBACK] - schedule.first[CAPTURE]) * (rate // 8000 + 1)
         self.tail = 0
         self.loopback = loopback
         self.schedule = schedule
@@ -281,6 +344,13 @@ class AudioStream:
                     if not frame and not any(samples):
                         self.silence += 1
                         continue
+                    if self.first_free and not frame and not self.lost:
+                        # The frames before this one played while capture was not
+                        # active. The device has not more than 5 ms of audio in it.
+                        self.lost = (samples[0] >> 8) & 0x1ffff
+                        assert self.frames[PLAYBACK] - 40 * (self.rate // 8000 + 1) <= self.lost, (
+                            f"First frame {self.lost} at {tick}, after {self.frames[PLAYBACK]} playback frames")
+                        self.first_free = False
                     frame += self.lost
                     # After the last playback frame only silence can follow.
                     if (self.count[PLAYBACK] == self.playback_packets
@@ -318,9 +388,7 @@ class AudioStream:
 
     def finish(self, seconds):
         for ep, period in PERIOD.items():
-            omitted = self.schedule.omitted(ep) if self.schedule else 0
-            assert self.count[ep] == (microframes(seconds) - (TAIL if ep == PLAYBACK else 0)) // period - omitted, (
-                ep, self.count[ep])
+            assert self.count[ep] == self.packets[ep], (ep, self.count[ep])
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
                   f"{min(offsets)/60:.3f}..{max(offsets)/60:.3f} us")
@@ -329,14 +397,13 @@ class AudioStream:
               f"token order {dict(self.order)}")
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
-            missing = (self.schedule.omitted(ep) if self.schedule else 0) + (TAIL if ep == PLAYBACK else 0)
-            assert abs(self.frames[ep] - int(self.rate * seconds - missing * self.rate // 8000)) <= max(20, 80 * seconds)
+            assert abs(self.frames[ep] - self.packets[ep] * self.rate // 8000) <= max(20, 80 * seconds)
         if self.loopback:
-            assert self.silence <= self.rate // 100 and self.silence < self.frames[CAPTURE]
+            assert self.silence <= self.silence_limit and self.silence < self.frames[CAPTURE]
             returned = self.frames[CAPTURE] - self.silence - self.muted - self.tail
             # With an omission at the end, the last frames need not return.
             complete = returned + self.lost == self.frames[PLAYBACK]
-            if self.schedule and self.schedule.end:
+            if self.open_end or (self.schedule and self.schedule.end):
                 complete = 0 < returned and returned + self.lost <= self.frames[PLAYBACK]
             assert complete, (
                 f"Returned {returned + self.lost} of {self.frames[PLAYBACK]} playback frames")
@@ -358,13 +425,18 @@ def ack_gap_ns(data, ticks):
 def check_trace(path, mode, rates, seconds, schedule=None):
     # Expected controls for 2AMi8o8xxxxxx: clock 41, capture interface 2,
     # playback interface 1. Check completion of each status stage as well.
+    interface = {CAPTURE: 2, PLAYBACK: 1}
+    events = (schedule.interface_events() if schedule else
+              [(CAPTURE, 1), (PLAYBACK, 1), (PLAYBACK, 0), (CAPTURE, 0)])
     expected = []
     previous = None
     for rate in rates:
         if rate != previous:
             expected.append(("set", rate))
-        expected.extend([("get", rate), (2, 1), (1, 1), (1, 0), (2, 0)])
+        expected.append(("get", rate))
+        expected.extend((interface[ep], alt) for ep, alt in events)
         previous = rate
+    active = set()  # Interfaces with alternate setting 1.
     stream = iter(packets(path))
 
     def following(start, kind):
@@ -414,6 +486,8 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                     address = data[3]
                 elif data[1:3] == b"\x01\x0b":  # SET_INTERFACE
                     control = (data[5], data[3])
+                    if not data[3]:
+                        active.discard(data[5])  # No transaction can follow this request.
                 elif data[1:3] in (b"\x21\x01", b"\xa1\x01"):  # SAM_FREQ CUR
                     assert data[3:9] == b"\x00\x01\x00\x29\x04\x00", start
                     control = ("set" if data[1] == 0x21 else "get", None)
@@ -426,12 +500,15 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                 assert pid == (OUT if request == "get" else IN) and len(data) == 3, start
                 assert expected and control == expected[0], (tick, control, expected[:1])
                 expected.pop(0)
-                if control == (1, 1):
-                    current = AudioStream(rates[completed], mode == "loopback", schedule, seconds)
-                elif control == (1, 0):
-                    current.finish(seconds)
-                    completed += 1
-                    current = None
+                if control[0] in interface.values():
+                    if control[1]:
+                        active.add(control[0])
+                        if current is None:
+                            current = AudioStream(rates[completed], mode == "loopback", schedule, seconds)
+                    elif not active:
+                        current.finish(seconds)
+                        completed += 1
+                        current = None
                 control = None
             continue
 
@@ -439,6 +516,8 @@ def check_trace(path, mode, rates, seconds, schedule=None):
         assert address and fields & 0x7f == address, f"Wrong device at tick {start}"
         assert ep in PERIOD and pid != SETUP and data[0] == DATA0, start
         assert current is not None, f"ISO outside active stream at tick {tick}"
+        assert interface[CAPTURE if ep == CAPTURE else PLAYBACK] in active, (
+            f"EP {ep:02x} at tick {tick}: its interface is not active")
         try:
             current.record(tick, start - sof, ep, data[1:-2])
         except AssertionError as exc:

@@ -44,9 +44,9 @@ through the device FIFOs and the physical I2S pins. Software loopback
 inside the device firmware is not used, because it bypasses AudioHub and I2S.
 
 The first two analogue outputs of each board connect to the first two
-analogue inputs of the other board. These connections are for the planned
-tests that have only playback or only capture active
-(:need:`S_SPLIT`). Digital loopback cannot return audio in these tests.
+analogue inputs of the other board. These connections are for a check of
+the audio while only playback or only capture is active. Digital loopback
+cannot return audio in that condition (:need:`S_SPLIT`).
 
 *****************
 Device under test

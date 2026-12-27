@@ -39,6 +39,22 @@ def test_token_order_and_jitter(uac2, rate, order):
     uac2([rate], seconds=1, order=order, jitter=4)
 
 
+# Each interface is active in its own range of microframes of a stream of 8000.
+@pytest.mark.parametrize("split", [
+    pytest.param("IN:0-8000,OUT:800-7200", id="capture-first"),
+    pytest.param("IN:0-8000,OUT:80-7200", id="capture-first-10ms"),
+    pytest.param("OUT:0-7200,IN:800-8000", id="playback-first"),
+    pytest.param("OUT:0-7200,IN:80-8000", id="playback-first-10ms"),
+    pytest.param("IN:0-4000,OUT:0-8000", id="capture-stops-first"),
+    pytest.param("IN:0-8000,OUT:0-4000", id="playback-stops-first"),
+    pytest.param("IN:0-6000,OUT:2000-8000", id="capture-then-playback"),
+    pytest.param("OUT:0-6000,IN:2000-8000", id="playback-then-capture"),
+])
+@spec("S_SPLIT")
+def test_independent_interfaces(uac2, rate, split):
+    uac2([rate, rate], seconds=1, order=FIXED, split=split)
+
+
 # Late initial capture is a separate test. Prime the profiles that start late.
 @pytest.mark.parametrize("profile, prime", [
     pytest.param("extreme", 0, id="extreme", marks=spec("S_EXTREME")),

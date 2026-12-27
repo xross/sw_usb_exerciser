@@ -142,6 +142,7 @@ def index_trace(trace, out, summary, schedule):
     summary.update(pages=pages, controls=controls, streams=streams, packets=0, naks=0,
                    descriptors=[], issues=[], sof=0)
     current = None
+    alternates = {}  # Alternate setting of each interface.
     measurement = None
     request, descriptor = "", bytearray()
     tick, origin, sof = -1, None, 0
@@ -200,8 +201,10 @@ def index_trace(trace, out, summary, schedule):
                         descriptor.clear()
                         if len(controls) < 2000:
                             controls.append([tick, text])
-                        if data[:6] == b"\x01\x0b\x00\x00\x01\x00":
-                            current = None
+                        if data[:2] == b"\x01\x0b":  # SET_INTERFACE
+                            alternates[data[4]] = data[2]
+                            if not any(alternates.values()):
+                                current = None
                     elif group[-1][1] == NAK:
                         summary["naks"] += 1
                         text += " · NAK"
@@ -327,9 +330,9 @@ def render(out, summary):
     temp.replace(out / "index.html")
 
 
-def configuration(rates, seconds, mode, order, jitter, seed, skip, images=()):
+def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), split=None):
     return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter,
-                seed=seed, skip=skip, firmware=os.getenv("XUH_DEVICE_REV", "unknown"),
+                seed=seed, skip=skip, split=split, firmware=os.getenv("XUH_DEVICE_REV", "unknown"),
                 revision=os.getenv("XUH_HOST_REV") or (revision() if images else "unknown"),
                 toolchain=os.getenv("XMOS_TOOL_PATH", "unknown"),
                 images={p.name: sha256(p.read_bytes()).hexdigest() for p in images},
@@ -344,6 +347,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float, default=1)
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--end", action="store_true")
+    parser.add_argument("--split")
     parser.add_argument("--mode", choices=["loopback", "duplex"], default="loopback")
     parser.add_argument("--order")
     parser.add_argument("--skip")
@@ -353,10 +357,10 @@ if __name__ == "__main__":
     parser.add_argument("--prime", type=int, default=0)
     a = parser.parse_args()
     rates = list(map(int, a.rates.split(","))) * a.repeat
-    config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip)
-    if (a.recovery or a.skip or a.jitter or a.prime) and not a.order:
+    config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip, split=a.split)
+    if (a.recovery or a.skip or a.jitter or a.prime or a.split) and not a.order:
         parser.error("--order is required for fault injection or jitter")
-    plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end) if a.order else None
+    plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end, a.split) if a.order else None
     failure = None
     try:
         check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan)

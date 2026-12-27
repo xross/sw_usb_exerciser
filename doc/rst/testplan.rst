@@ -250,6 +250,73 @@ Streaming tests
    Pass criteria: the common criteria for each of the nine streams. Each
    stream starts at frame 0 and contains no sample of an earlier stream.
 
+.. test-spec:: Independent start and stop of playback and capture
+   :id: S_SPLIT
+   :status: implemented
+   :tags: restart
+   :specifies: R_RESTART, R_START, R_STOP
+   :rate: 44100, 96000, 192000
+
+   Two streams of 1 s (8000 microframes) in one enumeration. In each stream
+   the capture interface and the playback interface are active in different
+   ranges of microframes. The host sets an interface 3 ms before its first
+   transaction and clears it 1 ms after its last one. It sends these
+   requests while the other interface has traffic. There is one test case
+   for each of these pairs of ranges:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 22 22 22
+
+      * - Test case
+        - Capture
+        - Playback
+        - Single direction
+      * - ``capture-first``
+        - 0 to 8000
+        - 800 to 7200
+        - Capture, 100 ms at each end
+      * - ``capture-first-10ms``
+        - 0 to 8000
+        - 80 to 7200
+        - Capture, 10 ms at the start
+      * - ``playback-first``
+        - 800 to 8000
+        - 0 to 7200
+        - Playback, 100 ms at the start
+      * - ``playback-first-10ms``
+        - 80 to 8000
+        - 0 to 7200
+        - Playback, 10 ms at the start
+      * - ``capture-stops-first``
+        - 0 to 4000
+        - 0 to 8000
+        - Playback, 500 ms at the end
+      * - ``playback-stops-first``
+        - 0 to 8000
+        - 0 to 4000
+        - Capture, 500 ms at the end
+      * - ``capture-then-playback``
+        - 0 to 6000
+        - 2000 to 8000
+        - Capture 250 ms, then playback 250 ms
+      * - ``playback-then-capture``
+        - 2000 to 8000
+        - 0 to 6000
+        - Playback 250 ms, then capture 250 ms
+
+   Pass criteria: the common criteria for the transactions of each
+   interface in its range, with these differences. There is no transaction
+   on an interface that is not set. While capture is active alone before
+   playback, it returns silent frames only. When capture starts after
+   playback, the first returned frame is one that the host sent in the 5 ms
+   before, and all later frames follow it in sequence. When capture stops
+   less than 10 ms after playback, the last playback frames need not return.
+   When playback stops first, each playback frame returns.
+
+   This test uses the digital return of the device, thus it cannot check
+   the audio that the device plays while capture is not active.
+
 .. test-spec:: Repeated restarts
    :id: S_CYCLING
    :status: implemented
@@ -554,25 +621,6 @@ These specifications have no automated test at this time.
    The sweeps show that the FIFO levels change between gaps: the silence of
    one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
    This test is thus expected to fail with the current ``lib_xua``.
-
-
-.. test-spec:: Independent start and stop of playback and capture
-   :id: S_SPLIT
-   :status: planned
-   :tags: restart
-   :specifies: R_RESTART
-
-   Start and stop the playback interface and the capture interface
-   independently, in the two orders and with different delays between them.
-
-   Pass criteria: each direction meets the common criteria while it is
-   active.
-
-   Digital loopback returns audio only while the two directions are
-   active. For one direction alone, the test must use the analogue
-   connections between the two boards, on the first two channels. The
-   check is then of signal and continuity, not of each sample value.
-
 
 Test bench qualification
 ========================

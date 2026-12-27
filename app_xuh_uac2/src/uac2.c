@@ -118,7 +118,7 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
     return bind_iso(host, fb, &audio->feedback);
 }
 
-XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate)
+XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned interfaces)
 {
     if (audio->capacity < (rate / MICROFRAMES + 1) * FRAME_BYTES)
         return XUH_ERR_UNSUPPORTED;
@@ -137,16 +137,21 @@ XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate)
     if (status != XUH_OK) return status;
     if (received != sizeof(readback) || readback != rate) return XUH_ERR_PROTOCOL;
     audio->rate = rate;
-    status = set_alt(host, audio->capture, 1);
-    if (status != XUH_OK) return status;
-    status = set_alt(host, audio->playback, 1);
-    if (status != XUH_OK) set_alt(host, audio->capture, 0);
+    if (interfaces & AUDIO_CAPTURE) {
+        status = set_alt(host, audio->capture, 1);
+        if (status != XUH_OK) return status;
+    }
+    if (interfaces & AUDIO_PLAYBACK) {
+        status = set_alt(host, audio->playback, 1);
+        if (status != XUH_OK && (interfaces & AUDIO_CAPTURE)) set_alt(host, audio->capture, 0);
+    }
     return status;
 }
 
-XUH_Status audio_stop(const Audio *audio, XUH_Host *host)
+XUH_Status audio_stop(const Audio *audio, XUH_Host *host, unsigned interfaces)
 {
-    XUH_Status playback = set_alt(host, audio->playback, 0);
-    XUH_Status capture = set_alt(host, audio->capture, 0);
+    XUH_Status playback = XUH_OK, capture = XUH_OK;
+    if (interfaces & AUDIO_PLAYBACK) playback = set_alt(host, audio->playback, 0);
+    if (interfaces & AUDIO_CAPTURE) capture = set_alt(host, audio->capture, 0);
     return playback != XUH_OK ? playback : capture;
 }
