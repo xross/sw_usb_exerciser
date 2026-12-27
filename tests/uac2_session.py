@@ -94,9 +94,15 @@ def evidence(sessions, url=None):
     def literal(text):
         return f"``{str(text).replace('`', chr(39)).strip() or 'unknown'}``"
 
+    def firmware(analogue):
+        # The analogue check uses a different device image.
+        return ", ".join(literal(name) for name in dict.fromkeys(
+            s["firmware"] for s in sessions if (s.get("mode") == "analogue") == analogue))
+
     first = sessions[0]
-    lines = [f":Device firmware: {literal(first['firmware'])}",
-             f":Host firmware: {literal(first['revision'])}",
+    lines = [f":Device firmware: {firmware(False)}"] if firmware(False) else []
+    lines += [f":Device firmware, analogue check: {firmware(True)}"] if firmware(True) else []
+    lines += [f":Host firmware: {literal(first['revision'])}",
              f":XTC Tools: {literal(first['toolchain'])}",
              f":Sessions: {len(sessions)}, from {first['date']} to {sessions[-1]['date']} (UTC)",
              "",
