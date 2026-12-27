@@ -70,6 +70,35 @@ the same directories and select duplex mode::
     xmake -C build -j3
     XUH_AUDIO_MODE=duplex python -m pytest -vs tests/test_uac2.py
 
+Analogue check of one direction
+===============================
+
+The digital return cannot show the audio of a stream that has only
+playback or only capture. ``app_xuh_uac2_analogue`` is the same host
+application with I2S and the codecs of the host board on tile 1, always at
+48 kHz. Connect the first two analogue outputs of each board to the first
+two analogue inputs of the other board. Use a device image without
+``I2S_LOOPBACK``, and give its path in ``XUH_ANALOGUE_DEVICE_XE``. The
+build of this repository makes the two host applications. It also needs
+``lib_board_support`` v1.5.0 and ``lib_i2s`` v6.0.1 in the host sandbox.
+
+The host sends a tone of 1 kHz and of 2 kHz on the first two playback
+channels and measures them on its analogue inputs. It plays a tone of 3 kHz
+and of 4 kHz on its analogue outputs and measures them in the capture
+data. In this mode ``XUH_AUDIO_SPLIT`` can name only one interface, and
+the other interface is then not set::
+
+    export XUH_AUDIO_MODE=analogue XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
+    XUH_AUDIO_SPLIT=OUT:0-8000 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_SPLIT=IN:0-8000,OUT:4000-8000 python -m pytest -vs tests/test_uac2.py
+
+Each interface that the list names must have 100 ms or more. The
+measurement is in blocks of 10 ms. Each block must have the number of
+rising zero crossings of its tone, with a tolerance of one, and a peak that
+is not less than half of the greatest peak. This shows that the tone is on
+the correct channel and has no interruption. It is not a measurement of
+audio quality.
+
 Rate changes and restarts
 =========================
 
@@ -369,6 +398,7 @@ Select a transaction for packet bytes and PCM words. The packet diagram
 shows measured token starts and approximate payload widths, not bit stuffing.
 
 Set ``XUH_DEVICE_REV`` to identify the device build and loopback path.
+Set ``XUH_ANALOGUE_DEVICE_REV`` for the device build of the analogue check.
 Set ``XUH_HOST_REV`` for a build outside a Git checkout. The report also
 records the image hashes, adapters, toolchain path and schedule. Raw captures
 can be large. Set an archive retention policy appropriate to the test duration.
@@ -418,7 +448,9 @@ minutes. It needs approximately 3 GB for the session reports. Use
 The regression requires all of ``XUH_HOST_ADAPTER``, ``XUH_DEVICE_ADAPTER``,
 ``XUH_DEVICE_XE`` and ``BEAGLE_SERIAL``. If one is not set, pytest skips
 the hardware sessions and the report shows them as skipped. This is the
-result of a Jenkins build, which has no test bench.
+result of a Jenkins build, which has no test bench. The analogue check
+requires ``XUH_ANALOGUE_DEVICE_XE`` in place of ``XUH_DEVICE_XE``, and
+pytest skips only its sessions if that variable is not set.
 
 ``xmosdoc`` writes the report to ``doc/_build/html``. It reads
 ``tests/pytest_result.xml`` and ``tests/pytest_result.inc``, thus run

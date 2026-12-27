@@ -3,6 +3,11 @@
 #include <string.h>
 #include <syscall.h>
 #include "uac2.h"
+#ifdef UAC2_ANALOGUE
+#include <xcore/channel.h>
+#include "meter.h"
+static chanend_t meter_chan;
+#endif
 
 /* Stop playback TAIL microframes before capture, as an application does.
  * The device can then return every frame before its interfaces are cleared. */
@@ -222,7 +227,8 @@ static void playback_complete(unsigned frames)
     final_frame = frames;
 }
 #else
-/* Resample the 48-point sine table at 1 kHz. */
+/* Resample the 48-point sine table: 1 kHz on the first channel and 2 kHz
+ * on the second, at -12 dB relative to full scale. */
 static unsigned tone_rate;
 static uint32_t sample(unsigned frame, unsigned channel)
 {
@@ -233,40 +239,88 @@ static uint32_t sample(unsigned frame, unsigned channel)
         -2048,-2030,-1978,-1892,-1774,-1625,-1448,-1247,-1024, -784, -530, -267
     };
     if (channel >= 2) return 0;
-    unsigned index = ((frame % (tone_rate / 100)) * 48000 / tone_rate) % 48;
-    return (uint32_t)sine[index] << 16;
+    unsigned index = (frame % (tone_rate / 100)) * 48000 / tone_rate * (channel + 1) % 48;
+    return (uint32_t)sine[index] << 18;
 }
 
-static unsigned peak[2], crossings[2], negative[2];
+/* A tone on two channels, in blocks of 10 ms: the least and the greatest
+ * number of rising zero crossings and the least and the greatest peak. */
+typedef struct {
+    unsigned blocks, least[2], most[2], low[2], high[2];
+} Tone;
+enum { TONE_THRESHOLD = 1 << 24, TONE_SETTLE = 400, TONE_GUARD = 160 };
+
+static Tone captured;
+static unsigned block_frames, crossings[2], peak[2], below[2];
 
 static void check_frame(const uint32_t *data, unsigned tick)
 {
+#ifdef UAC2_ANALOGUE
+    /* Measure after the analogue path settles, up to 20 ms before the end. */
+    if (tick < plan.first[CAPTURE] + TONE_SETTLE || tick >= plan.last[CAPTURE] - TONE_GUARD) return;
+#else
     (void)tick;
+#endif
     for (unsigned ch = 0; ch < 2; ++ch) {
-        int value = (int32_t)data[ch] >> 16;
-        unsigned magnitude = (unsigned)abs(value);
+        int32_t value = (int32_t)data[ch];
+        unsigned magnitude = value < 0 ? -(value + 1) : value;
         if (magnitude > peak[ch]) peak[ch] = magnitude;
-        if (value < -64) negative[ch] = 1;
-        if (value > 64 && negative[ch]) {
+        if (value < -TONE_THRESHOLD) below[ch] = 1;
+        else if (value > TONE_THRESHOLD && below[ch]) {
+            below[ch] = 0;
             ++crossings[ch];
-            negative[ch] = 0;
         }
     }
+    if (++block_frames < tone_rate / 100) return;
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        if (!captured.blocks || crossings[ch] < captured.least[ch]) captured.least[ch] = crossings[ch];
+        if (!captured.blocks || crossings[ch] > captured.most[ch]) captured.most[ch] = crossings[ch];
+        if (!captured.blocks || peak[ch] < captured.low[ch]) captured.low[ch] = peak[ch];
+        if (!captured.blocks || peak[ch] > captured.high[ch]) captured.high[ch] = peak[ch];
+        crossings[ch] = peak[ch] = 0;
+    }
+    block_frames = 0;
+    ++captured.blocks;
 }
 
 static void reset_signal(unsigned rate)
 {
+    static const Tone none;
     tone_rate = rate;
+    captured = none;
+    block_frames = 0;
     for (unsigned ch = 0; ch < 2; ++ch)
-        peak[ch] = crossings[ch] = negative[ch] = 0;
+        crossings[ch] = peak[ch] = below[ch] = 0;
+}
+
+/* Each block must have the crossings of its tone, within one, and a peak
+ * that is not less than half of the greatest peak. */
+static int report_tone(const char *name, const Tone *tone, unsigned hz0, unsigned hz1)
+{
+    const unsigned expected[2] = {hz0 / 100, hz1 / 100};
+    int bad = !tone->blocks;
+    printf("%s: %u blocks of 10 ms", name, tone->blocks);
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        printf(", channel %u crossings %u..%u peak %u..%u", ch, tone->least[ch], tone->most[ch],
+               tone->low[ch] >> 16, tone->high[ch] >> 16);
+        if (tone->least[ch] + 1 < expected[ch] || tone->most[ch] > expected[ch] + 1 ||
+            tone->low[ch] < (1u << 25) || tone->low[ch] < tone->high[ch] / 2) bad = 1;
+    }
+    printf("%s\n", bad ? " (not a continuous tone)" : "");
+    return bad;
 }
 
 static int check_signal(unsigned rate)
 {
     (void)rate;
-    printf("Capture peaks %u %u, rising crossings %u %u\n",
-           peak[0], peak[1], crossings[0], crossings[1]);
+#ifdef UAC2_ANALOGUE
+    if (plan.last[CAPTURE])
+        return report_tone("Analogue capture", &captured, METER_TONE_0_HZ, METER_TONE_1_HZ);
+    return 0;
+#else
+    report_tone("Capture", &captured, 1000, 2000);
     return 0; /* No external signal required for the USB test. */
+#endif
 }
 
 static void playback_complete(unsigned frames)
@@ -297,9 +351,11 @@ static void report(const char *name, const Statistics *s)
 
 /* Interfaces that the host sets before the stream and clears after it. The
  * others change during the stream, while the other interface has traffic. */
+/* An interface with no microframes is not set in this stream. */
 static unsigned before_stream(void)
 {
-    return (plan.first[CAPTURE] ? 0 : AUDIO_CAPTURE) | (plan.first[PLAYBACK] ? 0 : AUDIO_PLAYBACK);
+    return (plan.first[CAPTURE] || !plan.last[CAPTURE] ? 0 : AUDIO_CAPTURE) |
+           (plan.first[PLAYBACK] || !plan.last[PLAYBACK] ? 0 : AUDIO_PLAYBACK);
 }
 
 static unsigned after_stream(void)
@@ -316,11 +372,6 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
     static const Statistics empty = {0, 0, 0, 0, 0, 0, 0};
     static uint32_t setup[2], reply[(64 + 8) / 4];
     Statistics out = empty, in = empty, fb = empty;
-    if (!plan.split) {
-        plan.first[CAPTURE] = plan.first[PLAYBACK] = plan.first[FEEDBACK] = 0;
-        plan.last[CAPTURE] = plan.last[FEEDBACK] = packets;
-        plan.last[PLAYBACK] = packets - TAIL;
-    }
     const unsigned in_packets = plan.last[CAPTURE] - plan.first[CAPTURE] - omitted(CAPTURE);
     const unsigned out_packets = plan.last[PLAYBACK] - plan.first[PLAYBACK] - omitted(PLAYBACK);
     const unsigned fb_packets = (plan.last[FEEDBACK] - plan.first[FEEDBACK]) / FB_PERIOD - omitted(FEEDBACK);
@@ -331,11 +382,18 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
     unsigned ready = before_stream();
     for (unsigned ep = PLAYBACK; ep <= CAPTURE; ++ep) {
         unsigned bit = ep == CAPTURE ? AUDIO_CAPTURE : AUDIO_PLAYBACK;
+        if (!plan.last[ep]) continue;
         if (!(before_stream() & bit))
             events[n_events++] = (Event){plan.first[ep] - SPLIT_LEAD, ep, 1};
         if (!(after_stream() & bit))
             events[n_events++] = (Event){plan.last[ep] + SPLIT_LAG, ep, 0};
     }
+#ifdef UAC2_ANALOGUE
+    /* The meter on tile 1 measures the analogue outputs of the device. */
+    static const Tone none;
+    Tone played = none;
+    enum { BEFORE, MEASURE, DONE } metering = plan.last[PLAYBACK] ? BEFORE : DONE;
+#endif
     for (unsigned i = 1; i < n_events; ++i)
         for (unsigned j = i; j && events[j].at < events[j - 1].at; --j) {
             Event swap = events[j];
@@ -359,6 +417,25 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
     /* Each slot has its own lifetime. On submission failure drain any other
      * packets before switching the interfaces back to zero bandwidth. */
     do {
+#ifdef UAC2_ANALOGUE
+        if (metering != DONE) {
+            unsigned now = XUH_GetNextTick() - plan.start;
+            if (metering == BEFORE && (int)(now - plan.first[PLAYBACK] - TONE_SETTLE) >= 0) {
+                chan_out_word(meter_chan, METER_RESET);
+                metering = MEASURE;
+            } else if (metering == MEASURE && (int)(now - plan.last[PLAYBACK] + TONE_GUARD) >= 0) {
+                chan_out_word(meter_chan, METER_READ);
+                played.blocks = chan_in_word(meter_chan);
+                for (unsigned ch = 0; ch < 2; ++ch) {
+                    played.least[ch] = chan_in_word(meter_chan);
+                    played.most[ch] = chan_in_word(meter_chan);
+                    played.low[ch] = chan_in_word(meter_chan);
+                    played.high[ch] = chan_in_word(meter_chan);
+                }
+                metering = DONE;
+            }
+        }
+#endif
         /* The other interface continues to stream during this request. */
         if (control == IDLE && !status && next_event < n_events &&
                 (int)(XUH_GetNextTick() - plan.start - events[next_event].at) >= 0) {
@@ -464,6 +541,9 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
     printf("Frames OUT %u IN %u, invalid IN %u feedback %u, feedback Q16 %u..%u\n",
            sent, received, bad_in, bad_fb, min_speed, max_speed);
     if (status) return status;
+#ifdef UAC2_ANALOGUE
+    if (plan.last[PLAYBACK] && report_tone("Analogue playback", &played, 1000, 2000)) return 1;
+#endif
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
            abs((int)received - (int)((unsigned long long)in_packets * rate / MICROFRAMES)) > (int)(packets / 100) ||
@@ -492,8 +572,14 @@ static int valid_gap(unsigned ep, unsigned at, unsigned count, unsigned packets)
            at <= packets && at + count * period <= limit && !(plan.end && ep == FEEDBACK);
 }
 
+#ifdef UAC2_ANALOGUE
+void exercise(chanend c_out[2], chanend c_in[3], chanend c_meter)
+{
+    meter_chan = (chanend_t)c_meter;
+#else
 void exercise(chanend c_out[2], chanend c_in[3])
 {
+#endif
     /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile.
      * Arguments: stream length in ms, repeats of the rate list, an optional
      * schedule ("timed" and 19 values), then up to 32 sample rates. */
@@ -560,8 +646,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
             unsigned a = plan.first[CAPTURE], b = plan.last[CAPTURE];
             unsigned c = plan.first[PLAYBACK], d = plan.last[PLAYBACK];
             valid = !plan.skip && !(a && c) && !((a | b | c | d) & (FB_PERIOD - 1)) &&
-                    b <= packets && d <= packets && (!a || a >= 80) && (!c || c >= 80) &&
-                    (a > c ? a : c) + 160 <= (b < d ? b : d);
+                    b <= packets && d <= packets && (!a || a >= 80) && (!c || c >= 80);
+#ifdef UAC2_ANALOGUE
+            /* One interface can be absent. Each one has 100 ms or more. */
+            valid = valid && (!b || a + 800 <= b) && (!d || c + 800 <= d) && (b || d);
+#else
+            valid = valid && (a > c ? a : c) + 160 <= (b < d ? b : d);
+#endif
         }
         for (unsigned ep = PLAYBACK; ep <= FEEDBACK; ++ep) {
             unsigned us = plan.offset[ep];
@@ -585,6 +676,11 @@ void exercise(chanend c_out[2], chanend c_in[3])
             plan.gap_at[skip2] = at2;
             plan.gap_count[skip2] = count2;
         }
+    }
+    if (!plan.split) {
+        plan.first[CAPTURE] = plan.first[PLAYBACK] = plan.first[FEEDBACK] = 0;
+        plan.last[CAPTURE] = plan.last[FEEDBACK] = packets;
+        plan.last[PLAYBACK] = packets - TAIL;
     }
     for (unsigned i = 0; i < count; ++i) {
         unsigned r = rates[i];
@@ -624,8 +720,10 @@ void exercise(chanend c_out[2], chanend c_in[3])
             exit(1);
         }
     }
-#ifdef UAC2_LOOPBACK
+#if defined(UAC2_LOOPBACK)
     const char *mode = "loopback";
+#elif defined(UAC2_ANALOGUE)
+    const char *mode = "analogue";
 #else
     const char *mode = "duplex";
 #endif

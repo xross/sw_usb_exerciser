@@ -49,6 +49,19 @@ def uac2(tmp_path):
     return run
 
 
+@pytest.fixture
+def analogue(tmp_path):
+    """Run one session with the analogue host application and the analogue connections."""
+    missing = [name for name in uac2_session.ANALOGUE if not os.getenv(name)]
+    if missing:
+        pytest.skip("No analogue test bench: set " + ", ".join(missing))
+
+    def run(rates, seconds=2, **schedule):
+        uac2_session.run(tmp_path, "analogue", rates, seconds, keep_trace=False, **schedule)
+
+    return run
+
+
 def pytest_sessionfinish(session):
     # The test report includes this file next to the JUnit results.
     xml = session.config.getoption("xmlpath")

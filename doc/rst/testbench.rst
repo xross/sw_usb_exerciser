@@ -45,8 +45,14 @@ inside the device firmware is not used, because it bypasses AudioHub and I2S.
 
 The first two analogue outputs of each board connect to the first two
 analogue inputs of the other board. These connections are for a check of
-the audio while only playback or only capture is active. Digital loopback
-cannot return audio in that condition (:need:`S_SPLIT`).
+the audio while only playback or only capture is active (:need:`S_SOLO`).
+Digital loopback cannot return audio in that condition. For this check the
+host runs ``app_xuh_uac2_analogue``, which has I2S and the codecs of the
+host board on tile 1 at 48 kHz, and the device runs the same configuration
+without ``I2S_LOOPBACK``::
+
+    USB OUT -> lib_xua -> device DAC -> cable -> host ADC -> meter on the host
+    tone on the host -> host DAC -> cable -> device ADC -> lib_xua -> USB IN
 
 *****************
 Device under test

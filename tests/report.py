@@ -332,7 +332,8 @@ def render(out, summary):
 
 def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), split=None):
     return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter,
-                seed=seed, skip=skip, split=split, firmware=os.getenv("XUH_DEVICE_REV", "unknown"),
+                seed=seed, skip=skip, split=split,
+                firmware=os.getenv("XUH_ANALOGUE_DEVICE_REV" if mode == "analogue" else "XUH_DEVICE_REV", "unknown"),
                 revision=os.getenv("XUH_HOST_REV") or (revision() if images else "unknown"),
                 toolchain=os.getenv("XMOS_TOOL_PATH", "unknown"),
                 images={p.name: sha256(p.read_bytes()).hexdigest() for p in images},
@@ -348,7 +349,7 @@ if __name__ == "__main__":
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--end", action="store_true")
     parser.add_argument("--split")
-    parser.add_argument("--mode", choices=["loopback", "duplex"], default="loopback")
+    parser.add_argument("--mode", choices=["loopback", "duplex", "analogue"], default="loopback")
     parser.add_argument("--order")
     parser.add_argument("--skip")
     parser.add_argument("--jitter", type=int, default=0)

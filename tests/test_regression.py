@@ -55,6 +55,20 @@ def test_independent_interfaces(uac2, rate, split):
     uac2([rate, rate], seconds=1, order=FIXED, split=split)
 
 
+# The audio of each direction through the analogue connections of the two boards.
+@pytest.mark.parametrize("split", [
+    pytest.param("OUT:0-8000", id="playback-only"),
+    pytest.param("IN:0-8000", id="capture-only"),
+    pytest.param("OUT:0-8000,IN:4000-8000", id="capture-starts"),
+    pytest.param("IN:0-8000,OUT:4000-8000", id="playback-starts"),
+    pytest.param("OUT:0-8000,IN:0-4000", id="capture-stops"),
+    pytest.param("IN:0-8000,OUT:0-4000", id="playback-stops"),
+])
+@spec("S_SOLO")
+def test_single_direction_audio(analogue, rate, split):
+    analogue([rate, rate], seconds=1, order=FIXED, split=split)
+
+
 # Late initial capture is a separate test. Prime the profiles that start late.
 @pytest.mark.parametrize("profile, prime", [
     pytest.param("extreme", 0, id="extreme", marks=spec("S_EXTREME")),

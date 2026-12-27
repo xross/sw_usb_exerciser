@@ -49,17 +49,23 @@ class Schedule:
         self.split = bool(split)
         if split:
             assert not skip and not recovery, "Use independent interfaces without an omission"
+            # An interface that the list does not name is not set in the stream.
+            self.last = {ep: 0 for ep in PERIOD}
             for item in split.split(","):
                 name, window = item.split(":")
                 ep = self.endpoints[name.strip().upper()]
                 assert ep != FEEDBACK, "Feedback follows OUT"
                 self.first[ep], self.last[ep] = map(int, window.split("-"))
+                assert self.last[ep] > self.first[ep]
             self.first[FEEDBACK], self.last[FEEDBACK] = self.first[PLAYBACK], self.last[PLAYBACK]
             limits = [self.first[CAPTURE], self.last[CAPTURE], self.first[PLAYBACK], self.last[PLAYBACK]]
             assert all(x % 8 == 0 and 0 <= x <= self.total for x in limits), "Use whole USB frames in the stream"
-            assert min(self.first.values()) == 0, "One interface starts with the stream"
-            assert all(x == 0 or x >= 80 for x in self.first.values())
-            assert max(self.first.values()) + 160 <= min(self.last.values()), "Give the two interfaces 20 ms together"
+            present = [ep for ep in (CAPTURE, PLAYBACK) if self.last[ep]]
+            assert min(self.first[ep] for ep in present) == 0, "One interface starts with the stream"
+            assert all(not self.first[ep] or self.first[ep] >= 80 for ep in present)
+            if len(present) == 2:
+                assert max(self.first.values()) + 160 <= min(self.last[ep] for ep in present), (
+                    "Give the two interfaces 20 ms together")
         self.prime = prime
         self.profile = order.lower() if order.lower() in self.profiles[1:] else "fixed"
         self.seed = seed
@@ -137,19 +143,21 @@ class Schedule:
 
     def before_stream(self):
         """The interfaces that the host sets before the first transaction."""
-        return [ep for ep in (CAPTURE, PLAYBACK) if not self.first[ep]]
+        return [ep for ep in (CAPTURE, PLAYBACK) if not self.first[ep] and self.last[ep]]
 
     def after_stream(self):
         """The interfaces that the host clears after the last transaction."""
         if not self.split:
             return [PLAYBACK, CAPTURE]
         other = {PLAYBACK: CAPTURE, CAPTURE: PLAYBACK}
-        return [ep for ep in (PLAYBACK, CAPTURE) if self.last[ep] + 2 * self.LAG >= self.last[other[ep]]]
+        return [ep for ep in (PLAYBACK, CAPTURE)
+                if self.last[ep] and self.last[ep] + 2 * self.LAG >= self.last[other[ep]]]
 
     def interface_events(self):
         """SET_INTERFACE requests in a stream, in order: (endpoint, alternate setting)."""
-        during = [(self.first[ep] - self.LEAD, ep, 1) for ep in (PLAYBACK, CAPTURE) if ep not in self.before_stream()]
-        during += [(self.last[ep] + self.LAG, ep, 0) for ep in (PLAYBACK, CAPTURE) if ep not in self.after_stream()]
+        present = [ep for ep in (PLAYBACK, CAPTURE) if self.last[ep]]
+        during = [(self.first[ep] - self.LEAD, ep, 1) for ep in present if ep not in self.before_stream()]
+        during += [(self.last[ep] + self.LAG, ep, 0) for ep in present if ep not in self.after_stream()]
         return ([(ep, 1) for ep in self.before_stream()] + [(ep, alt) for _, ep, alt in sorted(during)]
                 + [(ep, 0) for ep in self.after_stream()])
 
@@ -258,11 +266,61 @@ def packets(path):
             yield int(start), bytes.fromhex(raw)
 
 
+class Tone:
+    """A tone on the first two channels, in blocks of 10 ms.
+
+    The same measurement as the host and the meter on its tile 1: the number
+    of rising zero crossings in each block, and the peak of each block.
+    """
+
+    THRESHOLD = 1 << 24
+    SETTLE, GUARD = 400, 160  # Microframes without a check at the start and at the end.
+
+    def __init__(self, rate, hz):
+        self.block, self.hz = rate // 100, hz
+        self.frames = self.blocks = 0
+        self.crossings, self.peak, self.below = [0, 0], [0, 0], [False, False]
+        self.least, self.most, self.low, self.high = [None] * 2, [None] * 2, [None] * 2, [None] * 2
+
+    def frame(self, samples):
+        for ch in (0, 1):
+            value = samples[ch] - (1 << 32) if samples[ch] >> 31 else samples[ch]
+            self.peak[ch] = max(self.peak[ch], -(value + 1) if value < 0 else value)
+            if value < -self.THRESHOLD:
+                self.below[ch] = True
+            elif value > self.THRESHOLD and self.below[ch]:
+                self.below[ch] = False
+                self.crossings[ch] += 1
+        self.frames += 1
+        if self.frames == self.block:
+            for ch in (0, 1):
+                first = not self.blocks
+                self.least[ch] = self.crossings[ch] if first else min(self.least[ch], self.crossings[ch])
+                self.most[ch] = self.crossings[ch] if first else max(self.most[ch], self.crossings[ch])
+                self.low[ch] = self.peak[ch] if first else min(self.low[ch], self.peak[ch])
+                self.high[ch] = self.peak[ch] if first else max(self.high[ch], self.peak[ch])
+            self.crossings, self.peak = [0, 0], [0, 0]
+            self.frames = 0
+            self.blocks += 1
+
+    def check(self):
+        """Each block has the crossings of its tone, within one, and a stable level."""
+        assert self.blocks, "No complete block of the tone"
+        for ch in (0, 1):
+            expected = self.hz[ch] // 100
+            assert expected - 1 <= self.least[ch] and self.most[ch] <= expected + 1, (
+                f"Channel {ch}: {self.least[ch]}..{self.most[ch]} crossings in 10 ms, expected {expected}")
+            assert self.low[ch] >= 1 << 25 and self.low[ch] >= self.high[ch] // 2, (
+                f"Channel {ch}: peak {self.low[ch]}..{self.high[ch]}")
+
+
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback, schedule=None, seconds=None):
+    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False):
         self.rate = rate
+        # The tones that the host plays on its analogue outputs, as the device captures them.
+        self.tone = Tone(rate, (3000, 4000)) if analogue else None
         # Number of OUT packets in a complete stream, if known.
         self.packets = None
         if seconds:
@@ -334,6 +392,11 @@ class AudioStream:
             # Recovery must end 5 ms after the last omission, unless the stream ends first.
             recover = length and at <= tick - self.start and (plan.end or tick - self.start < at + length + 40)
             missed_out, missed_in = plan.missed(PLAYBACK, at), plan.missed(CAPTURE, at)
+        if self.tone and ep == CAPTURE:
+            index = tick - self.start
+            if plan.first[CAPTURE] + Tone.SETTLE <= index < plan.last[CAPTURE] - Tone.GUARD:
+                for samples in iter_unpack("<8I", payload):
+                    self.tone.frame(samples)
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
@@ -389,15 +452,22 @@ class AudioStream:
     def finish(self, seconds):
         for ep, period in PERIOD.items():
             assert self.count[ep] == self.packets[ep], (ep, self.count[ep])
+            if not self.packets[ep]:
+                continue  # This interface is not set in the stream.
             offsets = self.offsets[ep]
             print(f"Beagle: {ep:02x} {self.count[ep]} packets, offset from SOF "
                   f"{min(offsets)/60:.3f}..{max(offsets)/60:.3f} us")
         self.order[" ".join(self.tokens)] += 1
-        print(f"Beagle: {self.rate} Hz feedback Q16 {min(self.feedback)}..{max(self.feedback)}, "
-              f"token order {dict(self.order)}")
+        if self.feedback:
+            print(f"Beagle: {self.rate} Hz feedback Q16 {min(self.feedback)}..{max(self.feedback)}, "
+                  f"token order {dict(self.order)}")
         for ep, sizes in self.sizes.items():
             print(f"Beagle: {ep:02x} frames per packet {dict(sizes)}")
             assert abs(self.frames[ep] - self.packets[ep] * self.rate // 8000) <= max(20, 80 * seconds)
+        if self.tone and self.packets[CAPTURE]:
+            self.tone.check()
+            print(f"Beagle: captured tone in {self.tone.blocks} blocks of 10 ms, crossings "
+                  f"{self.tone.least[0]}..{self.tone.most[0]} and {self.tone.least[1]}..{self.tone.most[1]}")
         if self.loopback:
             assert self.silence <= self.silence_limit and self.silence < self.frames[CAPTURE]
             returned = self.frames[CAPTURE] - self.silence - self.muted - self.tail
@@ -504,7 +574,8 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                     if control[1]:
                         active.add(control[0])
                         if current is None:
-                            current = AudioStream(rates[completed], mode == "loopback", schedule, seconds)
+                            current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
+                                                  mode == "analogue")
                     elif not active:
                         current.finish(seconds)
                         completed += 1

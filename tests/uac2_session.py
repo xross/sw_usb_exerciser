@@ -7,6 +7,8 @@ from report import configuration, publish
 from uac2_trace import Schedule, check_trace, microframes
 
 BENCH = ("XUH_HOST_ADAPTER", "XUH_DEVICE_ADAPTER", "XUH_DEVICE_XE", "BEAGLE_SERIAL")
+# The analogue test uses a second host application and a device image without the digital return.
+ANALOGUE = ("XUH_HOST_ADAPTER", "XUH_DEVICE_ADAPTER", "XUH_ANALOGUE_DEVICE_XE", "BEAGLE_SERIAL")
 
 # One entry per published session, for the test report.
 history = []
@@ -33,9 +35,12 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     base, rates = rates, rates * repeat
     timeout = 15 + len(rates) * (seconds + 1)
     assert host and device and host != device
-    assert mode in ("duplex", "loopback")
-    host_xe = Path(__file__).resolve().parents[1] / "app_xuh_uac2/bin/app_xuh_uac2.xe"
-    device_xe = Path(os.environ["XUH_DEVICE_XE"])
+    assert mode in ("duplex", "loopback", "analogue")
+    assert mode == "analogue" or not schedule or all(schedule.last[ep] for ep in schedule.last), (
+        "Only the analogue test can check a stream with one interface")
+    app = "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2"
+    host_xe = Path(__file__).resolve().parents[1] / app / "bin" / f"{app}.xe"
+    device_xe = Path(os.environ["XUH_ANALOGUE_DEVICE_XE" if mode == "analogue" else "XUH_DEVICE_XE"])
     assert host_xe.is_file() and device_xe.is_file()
 
     def run_host():

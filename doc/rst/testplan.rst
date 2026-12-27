@@ -316,6 +316,72 @@ Streaming tests
 
    This test uses the digital return of the device, thus it cannot check
    the audio that the device plays while capture is not active.
+   :need:`S_SOLO` does that check.
+
+.. test-spec:: Audio of one direction through the analogue connections
+   :id: S_SOLO
+   :status: implemented
+   :tags: restart, analogue
+   :specifies: R_RESTART, R_START, R_STOP
+   :rate: 44100, 96000, 192000
+
+   This test uses the analogue host application and a device image
+   without the digital return (see :doc:`testbench`). The host sends a tone
+   of 1 kHz on playback channel 1 and of 2 kHz on channel 2, and measures
+   the first two analogue outputs of the device. It plays a tone of 3 kHz
+   and of 4 kHz on the first two analogue inputs of the device, and
+   measures capture channels 1 and 2.
+
+   Two streams of 1 s (8000 microframes) in one enumeration. There is one
+   test case for each of these pairs of ranges, set as in :need:`S_SPLIT`:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 30 20 20 30
+
+      * - Test case
+        - Capture
+        - Playback
+        - Purpose
+      * - ``playback-only``
+        - Not set
+        - 0 to 8000
+        - Playback without capture
+      * - ``capture-only``
+        - 0 to 8000
+        - Not set
+        - Capture without playback
+      * - ``capture-starts``
+        - 4000 to 8000
+        - 0 to 8000
+        - Playback continues when capture starts
+      * - ``playback-starts``
+        - 0 to 8000
+        - 4000 to 8000
+        - Capture continues when playback starts
+      * - ``capture-stops``
+        - 0 to 4000
+        - 0 to 8000
+        - Playback continues when capture stops
+      * - ``playback-stops``
+        - 0 to 8000
+        - 0 to 4000
+        - Capture continues when playback stops
+
+   The measurement of a direction starts 50 ms after the first transaction
+   of its interface and stops 20 ms before the last one. It is in blocks of
+   10 ms.
+
+   Pass criteria: the common criteria for the transactions of each
+   interface, without the check of the sample values. In each block of each
+   channel, the number of rising zero crossings is that of the tone, with a
+   tolerance of one, and the peak is not less than half of the greatest
+   peak of the stream. The host measures the two directions. The trace
+   checker measures the captured tone from the analyser capture.
+
+   This is a check of continuity and of the channel, not of audio quality.
+   A discontinuity of less than one period of the tone can be within the
+   tolerance.
 
 .. test-spec:: Repeated restarts
    :id: S_CYCLING
@@ -658,6 +724,21 @@ They do not use hardware.
 
    After the last playback frame the checker must accept silent frames
    only. It must fail a stream in which the last frames do not return.
+
+.. test-spec:: Checker finds a discontinuity in a tone
+   :id: S_CHK_TONE
+   :status: implemented
+   :tags: test-bench, analogue
+   :specifies: R_CHECKER
+
+   The tone check of :need:`S_SOLO` must accept a continuous tone at three
+   sample rates. It must reject a tone with 2 ms of silence, a tone with an
+   incorrect frequency, two exchanged channels, a level that falls to less
+   than half, and a level that is too low. It must measure only the range
+   of the stream in which capture is active.
+
+   The test also records the limit of the check: it does not find a loss of
+   a whole number of periods of the two tones.
 
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG

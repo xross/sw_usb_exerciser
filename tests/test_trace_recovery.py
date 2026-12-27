@@ -1,9 +1,10 @@
 """Negative controls for recovery checks, without adapters or XTC Tools."""
+import math
 from struct import pack
 
 import pytest
 
-from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule
+from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone
 
 spec = pytest.mark.testplan
 
@@ -406,3 +407,65 @@ def test_capture_that_stops_first_does_not_require_the_last_frames():
         stream.offsets[ep][840] = 1
     with pytest.raises(AssertionError, match="Returned 23994 of 24000 playback frames"):
         stream.finish(1)
+
+
+def tone(seconds=0.1, rate=48000, hz=(3000, 4000), level=1 << 29):
+    """Frames of a sine on the first two channels, as unsigned 32-bit words."""
+    return [tuple(round(level * math.sin(2 * math.pi * f * n / rate)) & 0xffffffff for f in hz) + (0,) * 6
+            for n in range(int(seconds * rate))]
+
+
+@spec("S_CHK_TONE")
+def test_tone_check_accepts_a_continuous_tone_only():
+    def measure(frames, rate=48000):
+        meter = Tone(rate, (3000, 4000))
+        for frame in frames:
+            meter.frame(frame)
+        return meter
+
+    for rate in (44100, 48000, 192000):
+        meter = measure(tone(rate=rate), rate)
+        meter.check()
+        # The first block starts in the middle of a period, thus it can have one crossing less.
+        assert meter.blocks == 10 and meter.most == [30, 40] and meter.least in ([29, 39], [30, 40])
+    with pytest.raises(AssertionError, match="No complete block"):
+        measure(tone(0.005)).check()
+    # 2 ms of silence in one block.
+    frames = tone()
+    frames[2000:2096] = [(0,) * 8] * 96
+    with pytest.raises(AssertionError, match=r"Channel 0: 2[0-9]\.\.30 crossings in 10 ms, expected 30"):
+        measure(frames).check()
+    # The limit of this check: it cannot find a loss of a whole number of periods (here 2 ms).
+    frames = tone(0.102)
+    del frames[2000:2096]
+    measure(frames).check()
+    with pytest.raises(AssertionError, match="expected"):
+        measure(tone(hz=(3200, 4000))).check()
+    # The two channels are exchanged.
+    with pytest.raises(AssertionError, match=r"Channel 0: (39|40)\.\.40 crossings in 10 ms, expected 30"):
+        measure(tone(hz=(4000, 3000))).check()
+    # The level falls to less than half in the second half of the tone.
+    with pytest.raises(AssertionError, match="Channel 0: peak"):
+        measure(tone(0.05) + tone(0.05, level=1 << 27)).check()
+    with pytest.raises(AssertionError, match="peak"):
+        measure(tone(level=3 << 23)).check()
+
+
+@spec("S_CHK_TONE")
+def test_tone_check_uses_the_capture_range_of_the_stream():
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="IN:4000-8000,OUT:0-8000")
+    stream = AudioStream(48000, False, plan, 1, analogue=True)
+    stream.start = 0
+    payload = lambda frames: b"".join(pack("<8I", *frame) for frame in frames)
+    frames = tone(0.5)
+    # Silence in the 50 ms after capture starts and in the last 20 ms is not measured.
+    for index in range(4000):
+        chunk = frames[index * 6:index * 6 + 6]
+        measured = 4400 <= 4000 + index < 7840
+        stream.record(4000 + index, 840, CAPTURE, payload(chunk if measured else [(0,) * 8] * 6))
+    stream.tone.check()
+    assert stream.tone.blocks == 43
+    # An interface that is not set has no tone to check.
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="OUT:0-8000")
+    assert plan.interface_events() == [(PLAYBACK, 1), (PLAYBACK, 0)]
+    assert AudioStream(48000, False, plan, 1, analogue=True).packets == {PLAYBACK: 8000, CAPTURE: 0, FEEDBACK: 1000}
