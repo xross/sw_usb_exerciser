@@ -36,30 +36,40 @@ def pytest_collection_modifyitems(config, items):
     deselect_outside_testplan(config, items, ignore={"rate"} if config.getoption("rate") else ())
 
 
+def session(tmp_path, mode, build, bench):
+    missing = [name for name in uac2_session.bench(build) if not os.getenv(name)]
+    if missing:
+        pytest.skip(f"No {bench}: set " + ", ".join(missing))
+
+    def run(rates, seconds=2, **schedule):
+        uac2_session.run(tmp_path, mode, rates, seconds, keep_trace=False, build=build, **schedule)
+
+    return run
+
+
 @pytest.fixture
 def uac2(tmp_path):
     """Run one loopback session on the test bench, with an independent Beagle check."""
-    missing = [name for name in uac2_session.BENCH if not os.getenv(name)]
-    if missing:
-        pytest.skip("No test bench: set " + ", ".join(missing))
-
-    def run(rates, seconds=2, **schedule):
-        uac2_session.run(tmp_path, "loopback", rates, seconds, keep_trace=False, **schedule)
-
-    return run
+    return session(tmp_path, "loopback", "reference", "test bench")
 
 
 @pytest.fixture
 def analogue(tmp_path):
     """Run one session with the analogue host application and the analogue connections."""
-    missing = [name for name in uac2_session.ANALOGUE if not os.getenv(name)]
-    if missing:
-        pytest.skip("No analogue test bench: set " + ", ".join(missing))
+    return session(tmp_path, "analogue", "analogue", "analogue test bench")
 
-    def run(rates, seconds=2, **schedule):
-        uac2_session.run(tmp_path, "analogue", rates, seconds, keep_trace=False, **schedule)
 
-    return run
+@pytest.fixture
+def mixer(tmp_path):
+    """Run one session with the analogue host application and the device build with the mixer."""
+    run = session(tmp_path, "analogue", "mixer", "analogue test bench with the mixer build")
+    return lambda rates, seconds=2, **schedule: run(rates, seconds, mixer=True, **schedule)
+
+
+@pytest.fixture
+def uac2_formats(tmp_path):
+    """Run one loopback session with the device build that has three stream formats."""
+    return session(tmp_path, "loopback", "formats", "device build with stream formats")
 
 
 def pytest_sessionfinish(session):

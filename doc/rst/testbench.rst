@@ -62,8 +62,34 @@ The regression uses one configuration of the device:
 
 * USB Audio Class 2.0 at high speed, asynchronous, with explicit feedback.
 * Eight playback channels and eight capture channels.
-* Type I PCM in four-byte subslots.
+* Type I PCM with 24-bit samples in four-byte subslots.
 * Sample rates of 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
+
+The stream format tests (:need:`S_FORMAT`, :need:`S_FORMAT_CHANGE`) use a
+second build of this configuration. It has three alternate settings of
+each streaming interface, for playback and for capture:
+
+.. list-table::
+   :header-rows: 1
+   :widths: 30 35 35
+
+   * - Alternate setting
+     - Sample
+     - Subslot
+   * - 1
+     - 24 bits
+     - Four bytes
+   * - 2
+     - 16 bits
+     - Two bytes
+   * - 3
+     - 24 bits
+     - Three bytes
+
+The mixer test (:need:`S_MIXER`) uses a third build: the reference
+configuration with eight mixes (``MAX_MIX_COUNT=8``), without
+``I2S_LOOPBACK``. The host sets its mixer with the class requests of
+``lib_xua``: mixer unit 60 and output channel map 51.
 
 The run information in :doc:`test_results` identifies the firmware of each
 run.
@@ -81,6 +107,13 @@ The frame counter starts at zero in each stream. A checker can thus find a
 lost, repeated, late or exchanged sample from the data alone, on each
 channel. A silent frame has the value zero on all eight channels.
 
+A subslot of three bytes contains the three most significant bytes of this
+value. If playback or capture has 16-bit samples, the device returns only
+16 bits. The sample then has a 12-bit frame counter, and a subslot contains
+its most significant bytes::
+
+    c << 28 | (n & 0xfff) << 16
+
 **********
 Stimulus
 **********
@@ -95,6 +128,9 @@ Each session can change these controls without a rebuild:
 * **Sample rates.** One enumeration can contain up to 32 streams. A repeated
   rate tests a restart. A new rate changes the clock while the two
   interfaces are idle.
+* **Stream format.** Each stream can select an alternate setting for
+  playback and one for capture. The host reads the subslot size and the
+  sample size of each alternate setting from the descriptors.
 * **Token position.** The offset of each IN, OUT and feedback token from the
   start of the microframe, in microseconds. A profile can change the
   positions and the order in each microframe.
@@ -116,10 +152,12 @@ The **trace checker** on the test PC uses only the analyser capture. It
 checks:
 
 * high-speed negotiation, SOF numbers and SOF spacing;
-* the sequence of clock and interface requests, and the status stage of each;
+* the sequence of clock and interface requests, the alternate setting that
+  each interface request selects, and the status stage of each;
 * the microframe of each isochronous transaction and its offset from SOF,
   with a tolerance of 0.5 µs when the session has a schedule;
-* the packet sizes and the number of frames in each direction;
+* the packet sizes and the number of frames in each direction, for the
+  subslot size of the stream;
 * each feedback value;
 * each playback sample and each capture sample against the test signal.
 
@@ -146,7 +184,11 @@ then run::
     python -m pytest --junitxml=pytest_result.xml
 
 If one of the four variables is not set, the test cases that use the test
-bench are skipped. The tests of the trace checker do not use hardware.
+bench are skipped. The analogue check, the stream format tests and the
+mixer test each use a different device image, in
+``XUH_ANALOGUE_DEVICE_XE``, ``XUH_FORMAT_DEVICE_XE`` and
+``XUH_MIXER_DEVICE_XE``. Their test cases are skipped if that variable is
+not set. The tests of the trace checker do not use hardware.
 ``--rate 48000`` runs only one rate. Build this document after the tests::
 
     xmosdoc html

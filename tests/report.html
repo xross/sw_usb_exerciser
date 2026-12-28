@@ -53,7 +53,7 @@ $('overview').innerHTML=`${s.error?`<section class="bad">${esc(s.error)} ${failu
 <section><div class="bar"><strong>${s.pages.length?`${s.packets.toLocaleString()} packets · ${s.sof.toLocaleString()} SOFs · ${s.naks} control NAKs`:'No packet capture'}</strong>
 <span class="spacer"></span><a href="summary.json">JSON</a>${s.host?'<a href="host.log">Host log</a>':''}
 ${s.pages.length?'<a href="beagle.tsv.gz">Raw trace ↓</a><a href="#viewer">Explore packets ↓</a>':''}</div>
-<p class="muted">8 channels · 32-bit subslots · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')}${s.split?' · interfaces '+esc(s.split):''} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
+<p class="muted">8 channels · ${esc(s.subslots||'32-bit subslots')} · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')}${s.split?' · interfaces '+esc(s.split):''}${s.mixer?' · mixer loop':''} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
 ${(s.issues||[]).slice(0,10).map(([t,x])=>jump(t,`${t}: ${x}`)).join(' ')}</section>`;
 $('enum').hidden=$('viewer').hidden=!s.pages.length;
 $('descriptors').innerHTML=`<p>${(s.descriptors||[]).map(esc).join('<br>')}</p>`+(s.controls||[]).map(([t,x])=>`<p>${jump(t,t)} ${esc(x)}</p>`).join('');
@@ -107,8 +107,9 @@ function diagram(tick){
 function detail(r){
  const lines=r[7].map(([t,k,h])=>`+${us(t)} µs  ${k}\n${h.match(/.{1,32}/g).map(x=>x.match(/../g).join(' ')).join('\n')}`);
  if(['IN','OUT'].includes(r[2])&&r[4]){
- const data=r[7][1][2].slice(2,-4).match(/.{8}/g)||[];
- lines.push('PCM · little-endian words · channels 1–8');
+ const size=r[4]/parseInt(r[5])/8,bytes=[2,3].includes(size)?size:4;
+ const data=r[7][1][2].slice(2,-4).match(new RegExp(`.{${bytes*2}}`,'g'))||[];
+ lines.push(`PCM · little-endian ${bytes===4?'words':bytes+'-byte samples'} · channels 1–8`);
  for(let i=0;i<data.length;i+=8)lines.push(data.slice(i,i+8).map(x=>x.match(/../g).reverse().join('')).join('  '));
  }
  return lines.join('\n\n');

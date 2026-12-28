@@ -7,8 +7,45 @@ SOF, SETUP, IN, OUT = 0xa5, 0x2d, 0x69, 0xe1
 DATA0, DATA1, ACK, NAK = 0xc3, 0x4b, 0xd2, 0x5a
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
 PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
-FRAME_BYTES = 32
+CHANNELS = 8
 TAIL = 80  # The host stops playback this many microframes before capture.
+# Alternate settings of the streaming interfaces: subslot bytes and sample
+# bits. The reference build has alternate setting 1 of capture, and 1 and 2
+# of playback. The build for the format tests has all of them in each direction.
+FORMATS = {1: (4, 24), 2: (2, 16), 3: (3, 24)}
+DEFAULT = (1, 1)  # Alternate settings of playback and capture.
+# The SET CUR requests of the mixer loop: unit, wValue and value. Mixer unit
+# 60 removes playback channel 1 from mix 1 and adds analogue input 1 at 0 dB.
+# Output channel map 51 gives mix 1 to analogue output 1.
+MIXER_LOOP = [(60, 0x0100, 0x8000), (60, 0x0140, 0), (51, 0, 16)]
+
+
+def frames(payload, subslot=4):
+    """The frames of a packet. Each sample is the most significant bits of a 32-bit word."""
+    if subslot == 4:
+        return iter_unpack("<8I", payload)
+    if subslot == 2:
+        return (tuple(sample << 16 for sample in frame) for frame in iter_unpack("<8H", payload))
+    size, shift = CHANNELS * subslot, 32 - 8 * subslot
+    return (tuple(int.from_bytes(payload[i:i + subslot], "little") << shift
+                  for i in range(at, at + size, subslot)) for at in range(0, len(payload), size))
+
+
+class Signal:
+    """The channel number above a frame counter, in the most significant bits of each sample.
+
+    A 24-bit sample has a counter of 17 bits. If playback or capture has
+    16-bit samples, the counter has 12 bits.
+    """
+
+    def __init__(self, bits=24):
+        self.shift, self.mask, self.tag = (8, 0x1ffff, 25) if bits >= 24 else (16, 0xfff, 28)
+
+    def sample(self, channel, frame):
+        return channel << self.tag | (frame & self.mask) << self.shift
+
+    def frame(self, sample):
+        return (sample >> self.shift) & self.mask
 
 
 def microframes(seconds):
@@ -317,8 +354,10 @@ class Tone:
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False):
+    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT):
         self.rate = rate
+        self.subslot = {PLAYBACK: FORMATS[alternates[0]][0], CAPTURE: FORMATS[alternates[1]][0]}
+        self.signal = Signal(min(FORMATS[alt][1] for alt in alternates))
         # The tones that the host plays on its analogue outputs, as the device captures them.
         self.tone = Tone(rate, (3000, 4000)) if analogue else None
         # Number of OUT packets in a complete stream, if known.
@@ -381,9 +420,10 @@ class AudioStream:
             self.feedback[value] += 1
             return
 
-        size, remainder = divmod(len(payload), FRAME_BYTES)
+        size, remainder = divmod(len(payload), CHANNELS * self.subslot[ep])
         assert not remainder and (self.rate - 1) // 8000 <= size <= self.rate // 8000 + 1, (
             tick, ep, len(payload))
+        signal = self.signal
         self.sizes[ep][size] += 1
         plan = self.schedule
         recover = False
@@ -395,12 +435,12 @@ class AudioStream:
         if self.tone and ep == CAPTURE:
             index = tick - self.start
             if plan.first[CAPTURE] + Tone.SETTLE <= index < plan.last[CAPTURE] - Tone.GUARD:
-                for samples in iter_unpack("<8I", payload):
+                for samples in frames(payload, self.subslot[ep]):
                     self.tone.frame(samples)
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
-            for index, samples in enumerate(iter_unpack("<8I", payload), self.frames[ep]):
+            for index, samples in enumerate(frames(payload, self.subslot[ep]), self.frames[ep]):
                 frame = index
                 if ep == CAPTURE:
                     frame -= self.silence + self.muted + self.tail
@@ -410,7 +450,7 @@ class AudioStream:
                     if self.first_free and not frame and not self.lost:
                         # The frames before this one played while capture was not
                         # active. The device has not more than 5 ms of audio in it.
-                        self.lost = (samples[0] >> 8) & 0x1ffff
+                        self.lost = signal.frame(samples[0])
                         assert self.frames[PLAYBACK] - 40 * (self.rate // 8000 + 1) <= self.lost, (
                             f"First frame {self.lost} at {tick}, after {self.frames[PLAYBACK]} playback frames")
                         self.first_free = False
@@ -431,19 +471,19 @@ class AudioStream:
                             self.recovered = tick - self.start + 1
                             continue
                         if missed_in or plan.end:
-                            gap = ((samples[0] >> 8) - frame) % 131072
+                            gap = (signal.frame(samples[0]) - frame) % (signal.mask + 1)
                             if gap:
                                 self.lost += gap
                                 self.gap_loss[at] += gap
                                 limit = self.frames[PLAYBACK] if plan.end else (missed_in + 32) * (self.rate // 8000 + 1)
                                 assert self.gap_loss[at] <= limit, (
                                     f"Repeated frame or excessive loss at {tick}: delta "
-                                    f"{gap if gap < 65536 else gap - 131072} after {missed_in} missed IN")
+                                    f"{gap if gap <= signal.mask // 2 else gap - signal.mask - 1} after {missed_in} missed IN")
                                 frame += gap
                                 self.recovered = tick - self.start
                     assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
                 for channel, sample in enumerate(samples, 1):
-                    expected = channel << 25 | (frame & 0x1ffff) << 8
+                    expected = signal.sample(channel, frame)
                     assert sample == expected, (
                         f"{self.rate} Hz microframe {tick}, EP {ep:02x} frame {index} "
                         f"channel {channel}: expected {expected:08x}, got {sample:08x}")
@@ -492,19 +532,26 @@ def ack_gap_ns(data, ticks):
     return (ticks * 8 - 32 - len(bits) - stuffed - 8) / 0.48
 
 
-def check_trace(path, mode, rates, seconds, schedule=None):
+def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False):
+    """``formats`` has the alternate settings of playback and capture for each stream.
+
+    With ``mixer`` the host sets the clock and the mixer loop before the first stream.
+    """
     # Expected controls for 2AMi8o8xxxxxx: clock 41, capture interface 2,
     # playback interface 1. Check completion of each status stage as well.
     interface = {CAPTURE: 2, PLAYBACK: 1}
     events = (schedule.interface_events() if schedule else
               [(CAPTURE, 1), (PLAYBACK, 1), (PLAYBACK, 0), (CAPTURE, 0)])
-    expected = []
-    previous = None
-    for rate in rates:
+    formats = formats or [DEFAULT] * len(rates)
+    assert len(formats) == len(rates)
+    expected = [("set", rates[0]), ("get", rates[0])] if mixer else []
+    previous = rates[0] if mixer else None
+    units, unit = [], None  # SET CUR requests to units other than the clock.
+    for rate, (playback, capture) in zip(rates, formats):
         if rate != previous:
             expected.append(("set", rate))
         expected.append(("get", rate))
-        expected.extend((interface[ep], alt) for ep, alt in events)
+        expected.extend((interface[ep], alt and (capture if ep == CAPTURE else playback)) for ep, alt in events)
         previous = rate
     active = set()  # Interfaces with alternate setting 1.
     stream = iter(packets(path))
@@ -558,9 +605,15 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                     control = (data[5], data[3])
                     if not data[3]:
                         active.discard(data[5])  # No transaction can follow this request.
-                elif data[1:3] in (b"\x21\x01", b"\xa1\x01"):  # SAM_FREQ CUR
-                    assert data[3:9] == b"\x00\x01\x00\x29\x04\x00", start
+                elif data[1:3] in (b"\x21\x01", b"\xa1\x01") and data[6] == 0x29:  # CUR of the clock
+                    assert data[3:9] == b"\x00\x01\x00\x29\x04\x00", start  # SAM_FREQ
                     control = ("set" if data[1] == 0x21 else "get", None)
+                elif data[1:3] == b"\x21\x01":  # CUR of a different unit, such as the mixer
+                    unit = (data[6], int.from_bytes(data[3:5], "little"))
+            elif unit is not None:
+                assert pid == OUT, start
+                units.append((*unit, int.from_bytes(data[1:-2], "little")))
+                unit = None
             elif control is not None:
                 request, value = control
                 if value is None:
@@ -575,7 +628,7 @@ def check_trace(path, mode, rates, seconds, schedule=None):
                         active.add(control[0])
                         if current is None:
                             current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
-                                                  mode == "analogue")
+                                                  mode == "analogue", formats[completed])
                     elif not active:
                         current.finish(seconds)
                         completed += 1
@@ -595,6 +648,7 @@ def check_trace(path, mode, rates, seconds, schedule=None):
             raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
 
     assert not expected and control is None and completed == len(rates), (completed, expected)
+    assert units == (MIXER_LOOP if mixer else []), f"Mixer requests {units}"
     print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")
     assert ack_gaps, "Missing control IN transactions"
     print(f"Beagle: estimated EP0 host ACK gap {min(ack_gaps):.1f}..{max(ack_gaps):.1f} ns")

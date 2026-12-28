@@ -4,7 +4,7 @@ from struct import pack
 
 import pytest
 
-from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone
+from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone, check_trace
 
 spec = pytest.mark.testplan
 
@@ -469,3 +469,87 @@ def test_tone_check_uses_the_capture_range_of_the_stream():
     plan = Schedule("IN:14,FB:42,OUT:70", 0, None, 1, split="OUT:0-8000")
     assert plan.interface_events() == [(PLAYBACK, 1), (PLAYBACK, 0)]
     assert AudioStream(48000, False, plan, 1, analogue=True).packets == {PLAYBACK: 8000, CAPTURE: 0, FEEDBACK: 1000}
+
+
+def subslots(frame, count, subslot, bits=24):
+    """Frames with samples of this size. Each byte is made here, not by the checker."""
+    data = bytearray()
+    for n in range(frame, frame + count):
+        for ch in range(1, 9):
+            value = (ch << 17 | n & 0x1ffff) if bits == 24 else (ch << 12 | n & 0xfff)
+            # The most significant bytes of the sample, as the device sends them.
+            shift = 8 * subslot - bits
+            data += (value << shift if shift >= 0 else value >> -shift).to_bytes(subslot, "little")
+    return bytes(data)
+
+
+@pytest.mark.parametrize("alternates, sizes, bits", [
+    pytest.param((3, 3), (3, 3), 24, id="packed-24-bit"),
+    pytest.param((2, 2), (2, 2), 16, id="16-bit"),
+    pytest.param((3, 1), (3, 4), 24, id="packed-playback"),
+    pytest.param((2, 3), (2, 3), 16, id="16-bit-playback"),
+])
+@spec("S_CHK_FORMAT")
+def test_format_check_reads_each_subslot_size(alternates, sizes, bits):
+    def stream():
+        s = AudioStream(48000, True, alternates=alternates)
+        s.record(0, 840, PLAYBACK, subslots(0, 6, sizes[0], bits))
+        return s
+
+    s = stream()
+    # The 12-bit frame counter of a 16-bit stream wraps at frame 4096.
+    for tick in range(1, 700):
+        s.record(tick, 840, PLAYBACK, subslots(tick * 6, 6, sizes[0], bits))
+        s.record(tick, 120, CAPTURE, subslots(tick * 6 - 6, 6, sizes[1], bits))
+    assert s.frames == {PLAYBACK: 4200, CAPTURE: 4194}
+    # One incorrect bit in the last byte of one sample, in each direction.
+    for ep, size in zip((PLAYBACK, CAPTURE), sizes):
+        payload = bytearray(subslots(6 if ep == PLAYBACK else 0, 6, size, bits))
+        payload[5 * size - 1] ^= 0x10
+        with pytest.raises(AssertionError, match="channel 5: expected"):
+            stream().record(1, 480, ep, bytes(payload))
+    # A packet with the subslot size of a different alternate setting.
+    other = 4 if sizes[0] != 4 else 3
+    with pytest.raises(AssertionError):
+        stream().record(1, 480, PLAYBACK, subslots(6, 6, other, bits))
+    # A 24-bit signal in a stream that has 16-bit samples in one direction.
+    if bits == 16:
+        with pytest.raises(AssertionError, match="expected"):
+            stream().record(1, 480, PLAYBACK, subslots(6, 6, sizes[0], 24))
+
+
+@spec("S_CHK_FORMAT")
+def test_format_check_requires_the_alternate_setting_of_each_stream(tmp_path):
+    """The requests of a trace must select the alternate settings of the test."""
+    crc = b"\x00\x00"
+
+    def control(lines, setup, data=None):
+        token = lambda pid: bytes([pid, 1, 0])
+        direction_in = bool(setup[0] & 0x80)
+        lines += [token(0x2d), bytes([0xc3]) + setup + crc, b"\xd2"]
+        if data is not None:
+            lines += [token(0x69 if direction_in else 0xe1), bytes([0x4b]) + data + crc, b"\xd2"]
+        lines += [token(0xe1 if direction_in and data is not None else 0x69), bytes([0x4b]) + crc, b"\xd2"]
+
+    def trace(playback, capture):
+        lines = [bytes([0xa5, 0, 0]), bytes([0x2d, 0, 0]), b"\xc3\x00\x05\x01\x00\x00\x00\x00\x00" + crc, b"\xd2",
+                 bytes([0x69, 0, 0]), bytes([0x4b]) + crc, b"\xd2"]
+        rate = (48000).to_bytes(4, "little")
+        control(lines, b"\x21\x01\x00\x01\x00\x29\x04\x00", rate)
+        control(lines, b"\xa1\x01\x00\x01\x00\x29\x04\x00", rate)
+        # A request to the mixer unit is not a stream request.
+        control(lines, b"\x21\x01\x40\x01\x00\x3c\x02\x00", b"\x00\x00")
+        for interface, alt in ((2, capture), (1, playback), (1, 0), (2, 0)):
+            control(lines, bytes([1, 11, alt, 0, interface, 0, 0, 0]))
+        path = tmp_path / f"{playback}{capture}.tsv"
+        rows = ["0\t0\t0\t262144\t"] + [f"{i}\t0\t0\t0\t{line.hex()}" for i, line in enumerate(lines, 1)]
+        path.write_text("\n".join(rows) + "\n")
+        return path
+
+    with pytest.raises(AssertionError, match=r"\(2, 1\), \[\(2, 3\)\]"):
+        check_trace(trace(1, 1), "loopback", [48000], 0.001, formats=[(3, 3)])
+    with pytest.raises(AssertionError, match=r"\(1, 2\), \[\(1, 3\)\]"):
+        check_trace(trace(2, 3), "loopback", [48000], 0.001, formats=[(3, 3)])
+    # With the correct requests, the first fault is the stream without transactions.
+    with pytest.raises(AssertionError, match=r"^\(1, 0\)$"):
+        check_trace(trace(3, 3), "loopback", [48000], 0.001, formats=[(3, 3)])

@@ -36,6 +36,10 @@ void meter(server i2s_frame_callback_if i2s, client i2c_master_if i_i2c, chanend
     unsigned crossings[METER_CHANNELS] = {0, 0}, peak[METER_CHANNELS] = {0, 0};
     unsigned below[METER_CHANNELS] = {0, 0};
     unsigned least[METER_CHANNELS], most[METER_CHANNELS], low[METER_CHANNELS], high[METER_CHANNELS];
+    /* The measurement of the first input across the streams. */
+    unsigned loop_frames = 0, loop_blocks = 0, loop_crossings = 0, loop_peak = 0, loop_below = 0;
+    unsigned loop_least = 0, loop_most = 0, loop_low = 0, loop_high = 0;
+    unsigned loop_interval = 0, loop_longest = 0;
 
     xk_audio_316_mc_ab_AudioHwInit(i_i2c, meter_hw_config);
     while (1) {
@@ -55,6 +59,27 @@ void meter(server i2s_frame_callback_if i2s, client i2c_master_if i_i2c, chanend
                 else if (s > METER_THRESHOLD && below[ch]) {
                     below[ch] = 0;
                     ++crossings[ch];
+                }
+            }
+            if (n) {
+                int32_t s = sample[0];
+                unsigned magnitude = s < 0 ? -(s + 1) : s;
+                if (magnitude > loop_peak) loop_peak = magnitude;
+                /* An interval that has no end also counts. */
+                if (++loop_interval > loop_longest) loop_longest = loop_interval;
+                if (s < -METER_THRESHOLD) loop_below = 1;
+                else if (s > METER_THRESHOLD && loop_below) {
+                    loop_below = 0;
+                    ++loop_crossings;
+                    loop_interval = 0;
+                }
+                if (++loop_frames == BLOCK) {
+                    if (!loop_blocks || loop_crossings < loop_least) loop_least = loop_crossings;
+                    if (!loop_blocks || loop_crossings > loop_most) loop_most = loop_crossings;
+                    if (!loop_blocks || loop_peak < loop_low) loop_low = loop_peak;
+                    if (!loop_blocks || loop_peak > loop_high) loop_high = loop_peak;
+                    loop_crossings = loop_peak = loop_frames = 0;
+                    ++loop_blocks;
                 }
             }
             if (++frames == BLOCK) {
@@ -83,7 +108,19 @@ void meter(server i2s_frame_callback_if i2s, client i2c_master_if i_i2c, chanend
             break;
 
         case c_meter :> int command:
-            if (command == METER_READ) {
+            if (command == METER_LOOP_READ) {
+                c_meter <: loop_blocks;
+                c_meter <: loop_least;
+                c_meter <: loop_most;
+                c_meter <: loop_low;
+                c_meter <: loop_high;
+                c_meter <: loop_longest;
+            } else if (command == METER_LOOP_RESET) {
+                loop_frames = loop_blocks = loop_crossings = loop_peak = loop_below = 0;
+                loop_least = loop_most = loop_low = loop_high = 0;
+                /* The first interval is from this reset to the first crossing. */
+                loop_interval = loop_longest = 0;
+            } else if (command == METER_READ) {
                 c_meter <: blocks;
                 for (unsigned ch = 0; ch < METER_CHANNELS; ++ch) {
                     c_meter <: blocks ? least[ch] : 0;

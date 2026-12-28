@@ -16,10 +16,21 @@ from struct import iter_unpack, unpack
 import sys
 from uuid import uuid4
 
-from uac2_trace import (ACK, CAPTURE, DATA0, DATA1, FEEDBACK, IN, NAK, OUT, PERIOD,
+from uac2_trace import (ACK, CAPTURE, CHANNELS, DATA0, DATA1, FEEDBACK, FORMATS, IN, NAK, OUT, PERIOD,
                         PLAYBACK, SETUP, SOF, TAIL, Schedule, check_trace, microframes)
 
 HERE = Path(__file__).resolve().parent
+# Each device build: the variable with its image, the variable that identifies
+# it in the reports, and its name in the test report.
+BUILDS = {
+    "reference": ("XUH_DEVICE_XE", "XUH_DEVICE_REV", "Device firmware"),
+    # The analogue test uses a second host application and a device image without the digital return.
+    "analogue": ("XUH_ANALOGUE_DEVICE_XE", "XUH_ANALOGUE_DEVICE_REV", "Device firmware, analogue check"),
+    # The reference configuration with three alternate settings of each streaming interface.
+    "formats": ("XUH_FORMAT_DEVICE_XE", "XUH_FORMAT_DEVICE_REV", "Device firmware, stream formats"),
+    # The reference configuration with eight mixes, without the digital return.
+    "mixer": ("XUH_MIXER_DEVICE_XE", "XUH_MIXER_DEVICE_REV", "Device firmware, mixer"),
+}
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
 PID = {ACK: "ACK", DATA0: "DATA0", DATA1: "DATA1", SOF: "SOF", NAK: "NAK",
        SETUP: "SETUP", IN: "IN", OUT: "OUT", 0x1e: "STALL"}
@@ -54,7 +65,9 @@ def setup(data):
         descriptor = {1: "device", 2: "configuration", 3: "string"}.get(value >> 8, hex(value))
         return f"GET_DESCRIPTOR · {descriptor} · {length} B"
     if kind in (0x21, 0xa1) and request == 1:
-        return f"{'GET' if kind == 0xa1 else 'SET'} CUR · clock {index >> 8}"
+        # Units of the reference configuration.
+        unit = {41: "clock 41", 51: "output channel map", 60: "mixer"}.get(index >> 8, f"unit {index >> 8}")
+        return f"{'GET' if kind == 0xa1 else 'SET'} CUR · {unit}{f' · {value & 255}' if index >> 8 != 41 else ''}"
     if kind == 1 and request == 11:
         return f"SET_INTERFACE · {index} · alt {value}"
     name = {5: "SET_ADDRESS", 9: "SET_CONFIGURATION"}.get(request, f"Request {request:#x}")
@@ -208,7 +221,7 @@ def index_trace(trace, out, summary, schedule):
                     elif group[-1][1] == NAK:
                         summary["naks"] += 1
                         text += " · NAK"
-                    elif "CUR" in request and len(data) == 4:
+                    elif "clock" in request and len(data) == 4:
                         text = f"{request} · {int.from_bytes(data, 'little')} Hz"
                         if len(controls) < 2000:
                             controls.append([tick, text])
@@ -256,7 +269,9 @@ def index_trace(trace, out, summary, schedule):
                     if len(group) != 2 or group[1][1] != DATA0:
                         flag = "Missing or invalid DATA0"
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)
-                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) // 32} PCM frames"
+                    # Interface 1 is playback and interface 2 is capture.
+                    subslot = FORMATS.get(alternates.get(2 if ep == CAPTURE else 1), FORMATS[1])[0]
+                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) // (CHANNELS * subslot)} PCM frames"
                     bucket = (tick - current["start"]) // step
                     if not current["series"] or current["series"][-1][0] != bucket:
                         current["series"].append([bucket, tick, {}])
@@ -330,10 +345,17 @@ def render(out, summary):
     temp.replace(out / "index.html")
 
 
-def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), split=None):
+def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), split=None, formats=None,
+                  build=None, mixer=False):
+    build = build or ("analogue" if mode == "analogue" else "reference")
+    # The subslot sizes of each direction, in the order of their first use.
+    used = [list(dict.fromkeys(FORMATS[pair[i]][0] for pair in formats or [(1, 1)])) for i in (0, 1)]
+    subslots = " · ".join(f"{name} {', '.join(f'{size * 8}-bit' for size in sizes)} subslots"
+                          for name, sizes in zip(("OUT", "IN"), used))
     return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter,
-                seed=seed, skip=skip, split=split,
-                firmware=os.getenv("XUH_ANALOGUE_DEVICE_REV" if mode == "analogue" else "XUH_DEVICE_REV", "unknown"),
+                seed=seed, skip=skip, split=split, formats=formats, build=build, mixer=mixer,
+                subslots=subslots if formats else "32-bit subslots",
+                firmware=os.getenv(BUILDS[build][1], "unknown"),
                 revision=os.getenv("XUH_HOST_REV") or (revision() if images else "unknown"),
                 toolchain=os.getenv("XMOS_TOOL_PATH", "unknown"),
                 images={p.name: sha256(p.read_bytes()).hexdigest() for p in images},
@@ -349,6 +371,9 @@ if __name__ == "__main__":
     parser.add_argument("--repeat", type=int, default=1)
     parser.add_argument("--end", action="store_true")
     parser.add_argument("--split")
+    parser.add_argument("--formats", help="Alternate settings of playback and capture, such as 3:3. "
+                        "Give one pair, or one pair for each rate")
+    parser.add_argument("--mixer", action="store_true", help="The session used the mixer loop of the device")
     parser.add_argument("--mode", choices=["loopback", "duplex", "analogue"], default="loopback")
     parser.add_argument("--order")
     parser.add_argument("--skip")
@@ -357,14 +382,20 @@ if __name__ == "__main__":
     parser.add_argument("--recovery", action="store_true")
     parser.add_argument("--prime", type=int, default=0)
     a = parser.parse_args()
-    rates = list(map(int, a.rates.split(","))) * a.repeat
-    config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip, split=a.split)
+    rates = list(map(int, a.rates.split(",")))
+    formats = a.formats and [tuple(map(int, pair.split(":"))) for pair in a.formats.split(",")]
+    if formats and len(formats) == 1:
+        formats *= len(rates)
+    rates, formats = rates * a.repeat, formats and formats * a.repeat
+    config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip, split=a.split,
+                           formats=formats, build="formats" if formats else "mixer" if a.mixer else None,
+                           mixer=a.mixer)
     if (a.recovery or a.skip or a.jitter or a.prime or a.split) and not a.order:
         parser.error("--order is required for fault injection or jitter")
     plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end, a.split) if a.order else None
     failure = None
     try:
-        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan)
+        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan, formats, a.mixer)
         marker = f"PASS: UAC2 {a.mode} {rates[0]} Hz, {len(rates)} streams, {microframes(a.seconds) // 8} ms each"
         assert marker in (a.source / "host.log").read_text(), "Missing host PASS"
     except Exception as exc:

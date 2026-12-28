@@ -12,10 +12,50 @@ static chanend_t meter_chan;
 /* Stop playback TAIL microframes before capture, as an application does.
  * The device can then return every frame before its interfaces are cleared. */
 enum { UNITY = 65536, MAX_RATES = 32, MAX_STREAMS = 1024, TAIL = 80 };
+/* The mixer loop: microframes for the device to settle after the clock and
+ * the mixer change, microframes without a stream before and after each
+ * stream, and the tolerance in samples of the interval between two rising
+ * zero crossings of the tone. */
+enum { MIXER_SETTLE = 4000, MIXER_IDLE = 800, MIXER_JITTER = 3 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
 static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
 static uint32_t feedback[XUH_ISO_IN_BUFFER_BYTES / 4];
+
+/* A sample is the most significant bytes of a 32-bit word. On the bus it
+ * has the subslot size of its stream, in little-endian order. The eight
+ * samples of a frame use a whole number of words. */
+static unsigned out_subslot = 4, in_subslot = 4;
+
+static void pack(uint32_t *to, const uint32_t *s, unsigned subslot)
+{
+    if (subslot == 3) {
+        for (unsigned i = 0; i < CHANNELS; i += 4, to += 3, s += 4) {
+            to[0] = s[0] >> 8 | (s[1] >> 8) << 24;
+            to[1] = s[1] >> 16 | (s[2] >> 8) << 16;
+            to[2] = s[2] >> 24 | (s[3] >> 8) << 8;
+        }
+    } else if (subslot == 2) {
+        for (unsigned i = 0; i < CHANNELS; i += 2) *to++ = s[i] >> 16 | (s[i + 1] >> 16) << 16;
+    } else memcpy(to, s, CHANNELS * 4);
+}
+
+static void unpack(uint32_t *s, const uint32_t *from, unsigned subslot)
+{
+    if (subslot == 3) {
+        for (unsigned i = 0; i < CHANNELS; i += 4, from += 3, s += 4) {
+            s[0] = from[0] << 8;
+            s[1] = (from[0] >> 24) << 8 | from[1] << 16;
+            s[2] = (from[1] >> 16) << 8 | from[2] << 24;
+            s[3] = from[2] & ~0xffu;
+        }
+    } else {
+        for (unsigned i = 0; i < CHANNELS; i += 2, ++from) {
+            s[i] = *from << 16;
+            s[i + 1] = *from & ~0xffffu;
+        }
+    }
+}
 
 typedef struct {
     unsigned count, first, last, gaps, errors;
@@ -111,10 +151,22 @@ static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, u
 }
 
 #ifdef UAC2_LOOPBACK
-/* Preserve the channel tag when the 17-bit frame counter wraps. */
+/* The channel number is above a frame counter of 17 bits in a 24-bit sample,
+ * or of 12 bits in a 16-bit sample. Preserve the channel tag when the
+ * counter wraps. */
+static unsigned count_shift = 8, count_mask = 0x1ffff, tag_shift = 25;
+
 static uint32_t sample(unsigned frame, unsigned channel)
 {
-    return ((channel + 1) << 25) | ((frame & 0x1ffff) << 8);
+    return ((channel + 1) << tag_shift) | ((frame & count_mask) << count_shift);
+}
+
+/* A stream with 16-bit samples in one direction returns only 16 bits. */
+static void set_signal(unsigned bits)
+{
+    count_shift = bits < 24 ? 16 : 8;
+    count_mask = bits < 24 ? 0xfff : 0x1ffff;
+    tag_shift = bits < 24 ? 28 : 25;
 }
 
 static unsigned checked, mismatches, silence;
@@ -164,8 +216,8 @@ static void check_frame(const uint32_t *data, unsigned tick)
             return;
         }
         if ((plan.gap_count[CAPTURE] || plan.end) && data[0]) {
-            unsigned gap = ((data[0] >> 8) - checked - lost) & 0x1ffff;
-            if (gap && (plan.end ? gap < 65536 : gap + gap_lost <= (gap_length + 32) * MAX_FRAMES)) {
+            unsigned gap = ((data[0] >> count_shift) - checked - lost) & count_mask;
+            if (gap && (plan.end ? gap <= count_mask / 2 : gap + gap_lost <= (gap_length + 32) * MAX_FRAMES)) {
                 lost += gap;
                 gap_lost += gap;
                 recovery_tick = tick;
@@ -174,7 +226,7 @@ static void check_frame(const uint32_t *data, unsigned tick)
     }
     if (first_free) {
         /* The frames before this one played while capture was not active. */
-        lost = (data[0] >> 8) & 0x1ffff;
+        lost = (data[0] >> count_shift) & count_mask;
         first_free = 0;
     }
     for (unsigned ch = 0; ch < CHANNELS; ++ch)
@@ -327,6 +379,11 @@ static void playback_complete(unsigned frames)
 {
     (void)frames;
 }
+
+static void set_signal(unsigned bits)
+{
+    (void)bits;
+}
 #endif
 
 static void record(Statistics *s, XUH_Ep ep, unsigned period, int result)
@@ -366,6 +423,16 @@ static unsigned after_stream(void)
 }
 
 typedef struct { unsigned at, endpoint, alt; } Event;
+
+/* With the mixer loop, the first analogue output of the device has the tone
+ * that the host plays on the first analogue input, not playback channel 1. */
+static unsigned mixer_loop;
+
+static void wait_microframes(unsigned count)
+{
+    unsigned end = XUH_GetNextTick() + count;
+    while ((int)(XUH_GetNextTick() - end) < 0);
+}
 
 static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
 {
@@ -441,7 +508,8 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                 (int)(XUH_GetNextTick() - plan.start - events[next_event].at) >= 0) {
             const Event *e = &events[next_event];
             unsigned interface = e->endpoint == CAPTURE ? audio->capture : audio->playback;
-            setup[0] = 0x01 | 11 << 8 | e->alt << 16;  /* SET_INTERFACE */
+            unsigned alt = e->alt ? audio->alternate[e->endpoint == CAPTURE ? IN_STREAM : OUT_STREAM] : 0;
+            setup[0] = 0x01 | 11 << 8 | alt << 16;  /* SET_INTERFACE */
             setup[1] = interface;
             status = XUH_SubmitSetup(host->ep0Out, (uint8_t *)setup);
             if (!status) control = SETUP;
@@ -494,11 +562,12 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                     status = submit(&in, CAPTURE, audio->in, capture[in.count & 1], 0);
                     active_in = !status;
                 }
-                if (n < (int)(min_frames * FRAME_BYTES) || n > (int)(max_frames * FRAME_BYTES) ||
-                    n % FRAME_BYTES) {
+                const unsigned frame_bytes = CHANNELS * in_subslot;
+                if (n < (int)(min_frames * frame_bytes) || n > (int)(max_frames * frame_bytes) ||
+                    n % frame_bytes) {
                     ++bad_in;
                 } else {
-                    received += (unsigned)n / FRAME_BYTES;
+                    received += (unsigned)n / frame_bytes;
 #ifdef UAC2_LOOPBACK
                     if (plan.recover && plan.count == GAP_SWEEP && gap_length < 128 &&
                             in.last - plan.start >= gap_index + GAP_PERIOD) {
@@ -507,8 +576,14 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                         gap_lost = 0;
                     }
 #endif
-                    for (unsigned i = 0; i < (unsigned)n / 4; i += CHANNELS)
-                        check_frame(completed + i, in.last - plan.start);
+                    for (unsigned i = 0; i < (unsigned)n / 4; i += frame_bytes / 4) {
+                        uint32_t frame[CHANNELS];
+                        if (in_subslot == 4) check_frame(completed + i, in.last - plan.start);
+                        else {
+                            unpack(frame, completed + i, in_subslot);
+                            check_frame(frame, in.last - plan.start);
+                        }
+                    }
                 }
             }
         }
@@ -517,10 +592,13 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
             fraction += speed;
             unsigned frames = fraction >> 16;
             fraction &= UNITY - 1;
-            for (unsigned i = 0; i < frames; ++i)
-                for (unsigned ch = 0; ch < CHANNELS; ++ch)
-                    playback[i * CHANNELS + ch] = sample(sent + i, ch);
-            status = submit(&out, PLAYBACK, audio->out, playback, frames * FRAME_BYTES);
+            const unsigned frame_bytes = CHANNELS * out_subslot;
+            for (unsigned i = 0; i < frames; ++i) {
+                uint32_t frame[CHANNELS];
+                for (unsigned ch = 0; ch < CHANNELS; ++ch) frame[ch] = sample(sent + i, ch);
+                pack(playback + i * frame_bytes / 4, frame, out_subslot);
+            }
+            status = submit(&out, PLAYBACK, audio->out, playback, frames * frame_bytes);
             active_out = !status;
             if (active_out) sent += frames;
             if (active_out && out.count + 1 == out_packets) playback_complete(sent);
@@ -542,7 +620,8 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
            sent, received, bad_in, bad_fb, min_speed, max_speed);
     if (status) return status;
 #ifdef UAC2_ANALOGUE
-    if (plan.last[PLAYBACK] && report_tone("Analogue playback", &played, 1000, 2000)) return 1;
+    if (plan.last[PLAYBACK] && report_tone("Analogue playback", &played,
+                                           mixer_loop ? METER_TONE_0_HZ : 1000, 2000)) return 1;
 #endif
     return check_signal(rate) || out.gaps || in.gaps || fb.gaps ||
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
@@ -558,6 +637,23 @@ static unsigned argument(const char *arg)
         value = value * 10 + (*arg++ - '0');
     }
     return value;
+}
+
+/* A sample rate. The alternate settings of playback and capture can follow
+ * it, as in 48000:3:3. Without them each interface uses alternate setting 1. */
+static unsigned stream_argument(char *arg, unsigned alternates[2])
+{
+    alternates[OUT_STREAM] = alternates[IN_STREAM] = 1;
+    char *out = strchr(arg, ':');
+    if (out) {
+        *out++ = 0;
+        char *in = strchr(out, ':');
+        if (!in) return ~0u;
+        *in++ = 0;
+        alternates[OUT_STREAM] = argument(out);
+        alternates[IN_STREAM] = argument(in);
+    }
+    return argument(arg);
 }
 
 /* An omission ends 10 ms before playback stops, or with end set it can
@@ -582,11 +678,22 @@ void exercise(chanend c_out[2], chanend c_in[3])
 #endif
     /* Multi-tile XC main takes no arguments. Read xrun's argv on the USB tile.
      * Arguments: stream length in ms, repeats of the rate list, an optional
-     * schedule ("timed" and 19 values), then up to 32 sample rates. */
-    static char *argv[256];
-    int argc = _get_cmdline(argv, sizeof(argv));
+     * schedule ("timed" and 19 values), then up to 32 sample rates. A rate
+     * can have the alternate settings of its stream. */
+    static char *arguments[256];
+    char **argv = arguments;
+    int argc = _get_cmdline(arguments, sizeof(arguments));
+    /* "mixer" before the schedule selects the mixer loop of the device. */
+    if (argc > 3 && !strcmp(argv[3], "mixer")) {
+        mixer_loop = 1;
+        argv[3] = argv[2];
+        argv[2] = argv[1];
+        ++argv;
+        --argc;
+    }
     unsigned ms = 2000, repeat = 1, count = 1;
     unsigned rates[MAX_RATES] = {48000};
+    static unsigned alternates[MAX_RATES][2] = {{1, 1}};
     int first_rate = 3;
     if (argc > 3 && !strcmp(argv[3], "timed")) first_rate = 23;
     if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_RATES + first_rate) {
@@ -597,7 +704,7 @@ void exercise(chanend c_out[2], chanend c_in[3])
         ms = argument(argv[1]);
         repeat = argument(argv[2]);
         count = argc - first_rate;
-        for (unsigned i = 0; i < count; ++i) rates[i] = argument(argv[i + first_rate]);
+        for (unsigned i = 0; i < count; ++i) rates[i] = stream_argument(argv[i + first_rate], alternates[i]);
     }
     if (ms < 100 || ms > 600000 || !repeat || repeat > MAX_STREAMS || count * repeat > MAX_STREAMS) {
         puts("FAIL: unsupported stream length or number of streams");
@@ -705,9 +812,47 @@ void exercise(chanend c_out[2], chanend c_in[3])
         printf("FAIL: UAC2 init %d\n", status);
         exit(1);
     }
+#ifdef UAC2_ANALOGUE
+    if (mixer_loop) {
+        /* A new sample rate stops the audio of the device. Set the rate and
+         * the mixer, then start the measurement of the loop. From here, no
+         * request of the host is a reason for an interruption. */
+        for (unsigned i = 1; i < count; ++i) {
+            if (rates[i] != rates[0]) {
+                puts("FAIL: the mixer loop requires one sample rate");
+                exit(1);
+            }
+        }
+        status = audio_clock(&audio, &host, rates[0]);
+        if (status == XUH_OK) status = audio_mixer_loop(&audio, &host);
+        if (status != XUH_OK) {
+            printf("FAIL: mixer loop %d\n", status);
+            exit(1);
+        }
+        wait_microframes(MIXER_SETTLE);
+        chan_out_word(meter_chan, METER_LOOP_RESET);
+        wait_microframes(MIXER_IDLE);
+    }
+#else
+    if (mixer_loop) {
+        puts("FAIL: the mixer loop requires the analogue application");
+        exit(1);
+    }
+#endif
     for (unsigned i = 0; i < count * repeat; ++i) {
         unsigned rate = rates[i % count];
         printf("Stream %u: %u Hz for %u ms\n", i + 1, rate, ms);
+        if (audio_select(&audio, alternates[i % count][OUT_STREAM], alternates[i % count][IN_STREAM]) != XUH_OK) {
+            puts("FAIL: the device does not have these alternate settings");
+            exit(1);
+        }
+        const Format *to = audio_format(&audio, OUT_STREAM), *from = audio_format(&audio, IN_STREAM);
+        out_subslot = to->subslot;
+        in_subslot = from->subslot;
+        set_signal(to->bits < from->bits ? to->bits : from->bits);
+        printf("Format: OUT alternate %u, %u bits in %u bytes; IN alternate %u, %u bits in %u bytes\n",
+               audio.alternate[OUT_STREAM], to->bits, to->subslot,
+               audio.alternate[IN_STREAM], from->bits, from->subslot);
         status = audio_start(&audio, &host, rate, before_stream());
         if (status != XUH_OK) {
             printf("FAIL: UAC2 start %d\n", status);
@@ -719,7 +864,28 @@ void exercise(chanend c_out[2], chanend c_in[3])
             printf("FAIL: UAC2 stream %d stop %d\n", result, status);
             exit(1);
         }
+        /* The loop must continue while the two interfaces are idle. */
+        if (mixer_loop) wait_microframes(MIXER_IDLE);
     }
+#ifdef UAC2_ANALOGUE
+    if (mixer_loop) {
+        /* One tone through the mixer of the device, from before the first
+         * stream to after the last one. */
+        unsigned words[METER_LOOP_WORDS];
+        chan_out_word(meter_chan, METER_LOOP_READ);
+        for (unsigned i = 0; i < METER_LOOP_WORDS; ++i) words[i] = chan_in_word(meter_chan);
+        const unsigned expected = METER_TONE_0_HZ / 100, period = 48000 / METER_TONE_0_HZ;
+        int bad = !words[0] || words[1] + 1 < expected || words[2] > expected + 1 ||
+                  words[3] < (1u << 25) || words[3] < words[4] / 2 || words[5] > period + MIXER_JITTER;
+        printf("Mixer loop: %u blocks of 10 ms, crossings %u..%u peak %u..%u, longest interval %u samples%s\n",
+               words[0], words[1], words[2], words[3] >> 16, words[4] >> 16, words[5],
+               bad ? " (not a continuous tone)" : "");
+        if (bad) {
+            puts("FAIL: the mixer loop of the device was interrupted");
+            exit(1);
+        }
+    }
+#endif
 #if defined(UAC2_LOOPBACK)
     const char *mode = "loopback";
 #elif defined(UAC2_ANALOGUE)

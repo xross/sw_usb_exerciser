@@ -92,6 +92,29 @@ Streaming
    new enumeration, with the same sample rate or with a new sample rate. No
    sample of an earlier stream shall appear in a later stream.
 
+.. req:: Stream formats
+   :id: R_FORMAT
+   :status: supported
+   :tags: streaming, format
+
+   The device shall meet :need:`R_STREAM`, :need:`R_START` and
+   :need:`R_STOP` in each alternate setting of its two streaming interfaces:
+   24-bit samples in four-byte subslots, 24-bit samples in three-byte
+   subslots and 16-bit samples in two-byte subslots. The host can select a
+   different alternate setting for each direction and for each stream. No
+   sample of an earlier stream shall appear in a later stream.
+
+.. req:: Mixer continues without USB streams
+   :id: R_MIXER
+   :status: supported
+   :tags: mixer, restart
+
+   With the default configuration (``XUA_LOW_POWER_NON_STREAMING`` not
+   set), audio that the mixer sends from an analogue input to an analogue
+   output shall continue without an interruption when the host starts or
+   stops playback or capture, and while the two interfaces are idle. A
+   change of the sample rate can interrupt it.
+
 Service timing
 ==============
 
@@ -382,6 +405,120 @@ Streaming tests
    This is a check of continuity and of the channel, not of audio quality.
    A discontinuity of less than one period of the tone can be within the
    tolerance.
+
+.. test-spec:: Mixer loop continues when the interfaces start and stop
+   :id: S_MIXER
+   :status: implemented
+   :tags: mixer, restart, analogue
+   :specifies: R_MIXER
+   :rate: 44100, 96000, 192000
+
+   This test uses the analogue host application and the device build with
+   eight mixes, without the digital return (see :doc:`testbench`). After
+   enumeration the host sets the clock to the sample rate. It then sets the
+   mixer: mix 1 has only the first analogue input, and the first analogue
+   output has mix 1. The host plays a tone of 3 kHz on that input, thus the
+   tone returns on the first analogue output without USB.
+
+   The host waits 500 ms, then starts the measurement of the returned tone.
+   It then runs two streams of 1 s in one enumeration, with 100 ms without
+   a stream before and after each one. There is one test case for each of
+   these pairs of ranges, set as in :need:`S_SPLIT`:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 34 22 22
+
+      * - Test case
+        - Capture
+        - Playback
+      * - ``playback-only``
+        - Not set
+        - 0 to 8000
+      * - ``capture-only``
+        - 0 to 8000
+        - Not set
+      * - ``playback-and-capture``
+        - 0 to 8000
+        - 0 to 8000
+      * - ``capture-starts``
+        - 4000 to 8000
+        - 0 to 8000
+      * - ``playback-starts``
+        - 0 to 8000
+        - 4000 to 8000
+      * - ``capture-stops``
+        - 0 to 4000
+        - 0 to 8000
+      * - ``playback-stops``
+        - 0 to 8000
+        - 0 to 4000
+
+   The measurement stops after the last stream. It is in blocks of 10 ms,
+   and it also records the number of samples from each rising zero crossing
+   to the next.
+
+   Pass criteria: in each block the tone has 30 rising zero crossings, with
+   a tolerance of one, and a peak that is not less than half of the
+   greatest peak. No interval between two rising zero crossings is more
+   than 19 samples at 48 kHz (the period of the tone is 16 samples). The
+   criteria of :need:`S_SOLO` apply to each stream, with the 3 kHz tone on
+   the first analogue output and the 2 kHz playback tone on the second.
+
+   The host sets the sample rate before the measurement starts, and the
+   two streams have the same rate. Thus no request of the host during the
+   measurement is a reason for an interruption.
+
+.. test-spec:: Loopback in each stream format
+   :id: S_FORMAT
+   :status: implemented
+   :tags: streaming, format
+   :specifies: R_FORMAT, R_STREAM
+
+   This test uses the device build with three alternate settings of each
+   streaming interface (see :doc:`testbench`). One stream of 1 s with the
+   normal host scheduler. There is one test case for each of these pairs of
+   alternate settings:
+
+   .. list-table::
+      :header-rows: 1
+      :widths: 28 36 36
+
+      * - Test case
+        - Playback
+        - Capture
+      * - ``packed-24-bit``
+        - 3: 24 bits in three bytes
+        - 3: 24 bits in three bytes
+      * - ``16-bit``
+        - 2: 16 bits in two bytes
+        - 2: 16 bits in two bytes
+      * - ``packed-playback``
+        - 3: 24 bits in three bytes
+        - 1: 24 bits in four bytes
+      * - ``packed-capture``
+        - 1: 24 bits in four bytes
+        - 3: 24 bits in three bytes
+
+   Pass criteria: the common criteria. Each packet has a whole number of
+   frames of the subslot size of its alternate setting. Each SET_INTERFACE
+   request selects the alternate setting of the test case.
+
+.. test-spec:: Change of stream format between streams
+   :id: S_FORMAT_CHANGE
+   :status: implemented
+   :tags: restart, format
+   :specifies: R_FORMAT, R_RESTART
+   :rate: 44100, 96000, 192000
+
+   This test uses the same device build as :need:`S_FORMAT`. Eight streams
+   of 250 ms in one enumeration, at one sample rate. The alternate settings
+   of playback and capture are, in sequence: 1 and 1, 3 and 3, 2 and 2,
+   3 and 1, 1 and 3, 2 and 3, 3 and 2, then 1 and 1. Thus each stream has a
+   different format from the stream before it, in each direction.
+
+   Pass criteria: as :need:`S_FORMAT`, for each of the eight streams. Each
+   stream starts at frame 0 and contains no sample of an earlier stream.
 
 .. test-spec:: Repeated restarts
    :id: S_CYCLING
@@ -740,6 +877,19 @@ They do not use hardware.
    The test also records the limit of the check: it does not find a loss of
    a whole number of periods of the two tones.
 
+.. test-spec:: Checker reads each stream format
+   :id: S_CHK_FORMAT
+   :status: implemented
+   :tags: test-bench, format
+   :specifies: R_CHECKER
+
+   For each subslot size, the checker must accept the test signal in each
+   direction, across a wrap of the 12-bit frame counter. It must reject one
+   incorrect bit in the last byte of a sample, a packet with a different
+   subslot size, and the 24-bit signal in a stream that has 16-bit samples.
+   It must fail a trace in which a SET_INTERFACE request selects a
+   different alternate setting from that of the test.
+
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG
    :status: implemented
@@ -760,7 +910,15 @@ This plan does not test:
 * full-speed operation and USB Audio Class 1.0;
 * high-bandwidth isochronous endpoints (more than one transaction for each
   microframe);
-* other channel counts, sample formats and device configurations;
+* other channel counts and device configurations. With eight channels a
+  packet always has an even number of samples, thus the tests do not send
+  or receive a packed 24-bit packet with an odd number of samples;
+* 32-bit samples, DSD and DSD over PCM (a simulator test in ``lib_xua``
+  checks the order of the DSD bits);
+* the mixer with ``XUA_LOW_POWER_NON_STREAMING`` set, mix levels, and
+  mixes other than mix 1;
+* timed schedules, gaps and independent interfaces in a stream format
+  other than 24-bit samples in four-byte subslots;
 * implicit feedback and synchronous mode;
 * analogue performance and channel mapping at the connectors;
 * suspend, resume, reset and disconnection during a stream;

@@ -99,6 +99,60 @@ is not less than half of the greatest peak. This shows that the tone is on
 the correct channel and has no interruption. It is not a measurement of
 audio quality.
 
+Mixer loop
+==========
+
+The mixer of the device can send an analogue input to an analogue output
+without USB. This audio must continue when USB streams start and stop. For
+this check, build a device image with eight mixes and without
+``I2S_LOOPBACK``, and give its path in ``XUH_MIXER_DEVICE_XE``::
+
+    cmake -G "Unix Makefiles" -S "$app" -B "$app/build_mixer" -DEXTRA_BUILD_FLAGS=-DMAX_MIX_COUNT=8
+    xmake -C "$app/build_mixer" -j3 2AMi8o8xxxxxx
+
+With ``XUH_AUDIO_MIXER=1`` the analogue host application sets the clock,
+then sets the mixer: mix 1 has only the first analogue input, and the first
+analogue output has mix 1. The 3 kHz tone of the host then returns on its
+first analogue input. The host measures this tone from before the first
+stream to after the last one, with 100 ms without a stream before and
+after each stream. Use one sample rate::
+
+    export XUH_AUDIO_MODE=analogue XUH_AUDIO_MIXER=1 XUH_AUDIO_SCHEDULE=IN:14,FB:42,OUT:70
+    XUH_AUDIO_RATES=48000,48000 XUH_AUDIO_SPLIT=OUT:0-8000 python -m pytest -vs tests/test_uac2.py
+
+Each block of 10 ms must have 30 rising zero crossings, with a tolerance
+of one, and no interval between two crossings can be more than 19 samples.
+The test passes ``mixer`` to the host application before the schedule.
+
+Stream formats
+==============
+
+The reference configuration has 24-bit samples in four-byte subslots. For
+other formats, build a second device image with three alternate settings
+of each streaming interface, in a different build directory, and give its
+path in ``XUH_FORMAT_DEVICE_XE``::
+
+    cmake -G "Unix Makefiles" -S "$app" -B "$app/build_formats" "-DEXTRA_BUILD_FLAGS=-DI2S_LOOPBACK=1;-DUSB_LOOPBACK=0;-DOUTPUT_FORMAT_COUNT=3;-DSTREAM_FORMAT_OUTPUT_3_RESOLUTION_BITS=24;-DHS_STREAM_FORMAT_OUTPUT_3_SUBSLOT_BYTES=3;-DINPUT_FORMAT_COUNT=3;-DSTREAM_FORMAT_INPUT_2_RESOLUTION_BITS=16;-DSTREAM_FORMAT_INPUT_3_RESOLUTION_BITS=24;-DHS_STREAM_FORMAT_INPUT_3_SUBSLOT_BYTES=3"
+    xmake -C "$app/build_formats" -j3 2AMi8o8xxxxxx
+
+The two builds write the same file, thus copy each image before the next
+build. Alternate setting 1 is then 24 bits in four bytes, 2 is 16 bits in
+two bytes and 3 is 24 bits in three bytes, for playback and for capture.
+``XUH_AUDIO_FORMATS`` selects the alternate settings of playback and
+capture, as ``OUT:IN``. Give one pair for all streams, or one pair for
+each rate::
+
+    export XUH_AUDIO_MODE=loopback
+    XUH_AUDIO_FORMATS=3:3 python -m pytest -vs tests/test_uac2.py
+    XUH_AUDIO_RATES=48000,48000,48000 XUH_AUDIO_FORMATS=1:1,3:3,2:2 python -m pytest -vs tests/test_uac2.py
+
+The host reads the subslot size and the sample size of each alternate
+setting from the descriptors, and requires eight channels of PCM. A
+three-byte subslot has the three most significant bytes of the test
+signal. If playback or capture has 16-bit samples, the test signal has a
+12-bit frame counter (see ``doc/rst/testbench.rst``). The test passes each
+rate to the host application as ``RATE:OUT:IN``.
+
 Rate changes and restarts
 =========================
 
@@ -315,9 +369,9 @@ after it. Allow approximately 1 GB for the capture at 192000 Hz::
 What the test checks
 ====================
 
-The client selects a single programmable internal clock and alternate
-setting 1 on each AudioStreaming interface. It requires eight channels
-of Type I PCM in four-byte subslots.
+The client selects a single programmable internal clock and, by default,
+alternate setting 1 on each AudioStreaming interface. It requires eight
+channels of Type I PCM in subslots of two, three or four bytes.
 
 One task keeps a packet active on each of three endpoints. Playback starts
 at the selected rate divided by 8000, in 16.16 fixed point. The client
@@ -398,7 +452,9 @@ Select a transaction for packet bytes and PCM words. The packet diagram
 shows measured token starts and approximate payload widths, not bit stuffing.
 
 Set ``XUH_DEVICE_REV`` to identify the device build and loopback path.
-Set ``XUH_ANALOGUE_DEVICE_REV`` for the device build of the analogue check.
+Set ``XUH_ANALOGUE_DEVICE_REV`` for the device build of the analogue check
+and ``XUH_FORMAT_DEVICE_REV`` for the device build of the stream format tests.
+Set ``XUH_MIXER_DEVICE_REV`` for the device build of the mixer test.
 Set ``XUH_HOST_REV`` for a build outside a Git checkout. The report also
 records the image hashes, adapters, toolchain path and schedule. Raw captures
 can be large. Set an archive retention policy appropriate to the test duration.
@@ -408,6 +464,7 @@ supply the original settings, for example::
     python tests/report.py /path/to/run --seconds 1 --rates 44100,48000 --order extreme
     python tests/report.py /path/to/run --seconds 1 --order IN:14,FB:42,OUT:70 --skip OUT:4000:16 --recovery
     python tests/report.py /path/to/run --seconds 0.25 --rates 44100,48000 --repeat 15
+    python tests/report.py /path/to/run --seconds 1 --rates 48000 --formats 3:3
 
 The optional read-only catalogue binds only to the loopback interface.
 It lists completed sessions, filters by result or text and serves a ZIP
@@ -450,7 +507,9 @@ The regression requires all of ``XUH_HOST_ADAPTER``, ``XUH_DEVICE_ADAPTER``,
 the hardware sessions and the report shows them as skipped. This is the
 result of a Jenkins build, which has no test bench. The analogue check
 requires ``XUH_ANALOGUE_DEVICE_XE`` in place of ``XUH_DEVICE_XE``, and
-pytest skips only its sessions if that variable is not set.
+the stream format tests require ``XUH_FORMAT_DEVICE_XE`` and the mixer
+test requires ``XUH_MIXER_DEVICE_XE``. Pytest skips only the sessions of a
+build if its variable is not set.
 
 ``xmosdoc`` writes the report to ``doc/_build/html``. It reads
 ``tests/pytest_result.xml`` and ``tests/pytest_result.inc``, thus run

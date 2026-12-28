@@ -69,6 +69,42 @@ def test_single_direction_audio(analogue, rate, split):
     analogue([rate, rate], seconds=1, order=FIXED, split=split)
 
 
+# A tone through the mixer of the device, from its first analogue input to
+# its first analogue output, while the interfaces start and stop.
+@pytest.mark.parametrize("split", [
+    pytest.param("OUT:0-8000", id="playback-only"),
+    pytest.param("IN:0-8000", id="capture-only"),
+    pytest.param("IN:0-8000,OUT:0-8000", id="playback-and-capture"),
+    pytest.param("OUT:0-8000,IN:4000-8000", id="capture-starts"),
+    pytest.param("IN:0-8000,OUT:4000-8000", id="playback-starts"),
+    pytest.param("OUT:0-8000,IN:0-4000", id="capture-stops"),
+    pytest.param("IN:0-8000,OUT:0-4000", id="playback-stops"),
+])
+@spec("S_MIXER")
+def test_mixer_loop_continues(mixer, rate, split):
+    mixer([rate, rate], seconds=1, order=FIXED, split=split)
+
+
+# Alternate settings of playback and capture. 1: 24 bits in four bytes,
+# 2: 16 bits in two bytes, 3: 24 bits in three bytes.
+@pytest.mark.parametrize("alternates", [
+    pytest.param((3, 3), id="packed-24-bit"),
+    pytest.param((2, 2), id="16-bit"),
+    pytest.param((3, 1), id="packed-playback"),
+    pytest.param((1, 3), id="packed-capture"),
+])
+@spec("S_FORMAT")
+def test_stream_format(uac2_formats, rate, alternates):
+    uac2_formats([rate], seconds=1, formats=alternates)
+
+
+@spec("S_FORMAT_CHANGE")
+def test_stream_format_change(uac2_formats, rate):
+    # Each stream has a different format from the stream before it, in each direction.
+    sequence = [(1, 1), (3, 3), (2, 2), (3, 1), (1, 3), (2, 3), (3, 2), (1, 1)]
+    uac2_formats([rate] * len(sequence), seconds=0.25, formats=sequence)
+
+
 # Late initial capture is a separate test. Prime the profiles that start late.
 @pytest.mark.parametrize("profile, prime", [
     pytest.param("extreme", 0, id="extreme", marks=spec("S_EXTREME")),

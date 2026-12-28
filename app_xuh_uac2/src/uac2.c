@@ -10,8 +10,8 @@ enum {
 };
 
 /* The host records standard descriptors. Read configuration zero again for
- * the clock source and the PCM format of each selected alternate setting. */
-static XUH_Status check_format(XUH_Host *host, const Audio *audio, unsigned control,
+ * the clock source and the PCM format of each alternate setting. */
+static XUH_Status check_format(XUH_Host *host, Audio *audio, unsigned control,
                                unsigned *clockIndex)
 {
     uint8_t config[XUH_CONFIG_DESC_MAX];
@@ -23,8 +23,8 @@ static XUH_Status check_format(XUH_Host *host, const Audio *audio, unsigned cont
         size != (config[2] | (unsigned)config[3] << 8))
         return XUH_ERR_PROTOCOL;
 
-    unsigned stream = 0, pcm = 0, subslots = 0;
-    int ac = 0;
+    Format *format = NULL;
+    int ac = 0, pcm = 0;
     *clockIndex = 0;
     for (unsigned i = 0; i < size; i += config[i]) {
         const uint8_t *d = config + i;
@@ -32,9 +32,12 @@ static XUH_Status check_format(XUH_Host *host, const Audio *audio, unsigned cont
         if (d[1] == INTERFACE) {
             if (d[0] < 9) return XUH_ERR_PROTOCOL;
             ac = d[2] == control && d[3] == 0;
-            stream = 0;
-            if (d[3] == 1 && d[2] == audio->playback) stream = 1;
-            if (d[3] == 1 && d[2] == audio->capture) stream = 2;
+            format = NULL;
+            pcm = 0;
+            if (d[3] >= 1 && d[3] <= MAX_ALTERNATES) {
+                if (d[2] == audio->playback) format = &audio->formats[OUT_STREAM][d[3]];
+                if (d[2] == audio->capture) format = &audio->formats[IN_STREAM][d[3]];
+            }
         } else if (d[1] == CS_INTERFACE) {
             if (d[0] < 3) return XUH_ERR_PROTOCOL;
             if (ac && d[2] == CLOCK_SOURCE) {
@@ -43,24 +46,30 @@ static XUH_Status check_format(XUH_Host *host, const Audio *audio, unsigned cont
                 if (*clockIndex || (d[4] & 3) != 3 || (d[5] & 3) != 3)
                     return XUH_ERR_UNSUPPORTED;
                 *clockIndex = ((unsigned)d[3] << 8) | control;
-            } else if (stream && d[2] == AS_GENERAL) {
+            } else if (format && d[2] == AS_GENERAL) {
                 if (d[0] < 16) return XUH_ERR_PROTOCOL;
-                if (d[5] == 1 && (d[6] & 1) && d[10] == CHANNELS) pcm |= stream;
-            } else if (stream && d[2] == FORMAT_TYPE) {
+                pcm = d[5] == 1 && (d[6] & 1) && d[10] == CHANNELS;
+            } else if (format && d[2] == FORMAT_TYPE) {
                 if (d[0] < 6) return XUH_ERR_PROTOCOL;
-                if (d[3] == 1 && d[4] == 4 && (d[5] == 24 || d[5] == 32))
-                    subslots |= stream;
+                /* The sample uses all of its subslot, or 24 bits of four bytes. */
+                if (pcm && d[3] == 1 && d[4] >= 2 && d[4] <= 4 &&
+                        (d[5] == d[4] * 8 || (d[4] == 4 && d[5] == 24))) {
+                    format->subslot = d[4];
+                    format->bits = d[5];
+                }
             }
         }
     }
-    return *clockIndex && pcm == 3 && subslots == 3 ? XUH_OK : XUH_ERR_UNSUPPORTED;
+    return *clockIndex && audio->formats[OUT_STREAM][1].subslot &&
+           audio->formats[IN_STREAM][1].subslot ? XUH_OK : XUH_ERR_UNSUPPORTED;
 }
 
-static XUH_Status bind_iso(XUH_Host *host, const XUH_EndpointInfo *ep, XUH_Ep *slot)
+/* An endpoint has one configuration for all alternate settings. */
+static XUH_Status bind_iso(XUH_Host *host, const XUH_EndpointInfo *ep, unsigned capacity, XUH_Ep *slot)
 {
     XUH_Status status = XUH_Host_ClaimEndpoint(host, ep->address, slot);
     if (status != XUH_OK) return status;
-    if (XUH_ConfigureIsoEndpoint(*slot, ep->maxPacketSize, ep->interval))
+    if (XUH_ConfigureIsoEndpoint(*slot, capacity, ep->interval))
         return XUH_ERR_UNSUPPORTED;
     return XUH_OK;
 }
@@ -76,6 +85,9 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
     if (ac < 0 || device->speed != XUH_SPEED_HIGH) return XUH_ERR_UNSUPPORTED;
     const XUH_EndpointInfo *out = NULL, *in = NULL, *fb = NULL;
     unsigned fbInterface = 0;
+    static const Audio none;
+    *audio = none;
+    /* Alternate setting 1 gives the endpoints of the two interfaces. */
     for (unsigned i = 0; i < device->interfaceCount; ++i) {
         const XUH_InterfaceInfo *itf = &device->interfaces[i];
         if (itf->classCode != AUDIO || itf->subClass != STREAMING ||
@@ -105,23 +117,52 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
         audio->capture == audio->playback || in->address == fb->address)
         return XUH_ERR_UNSUPPORTED;
 
-    audio->rate = 0;
-    audio->capacity = in->maxPacketSize < out->maxPacketSize ? in->maxPacketSize : out->maxPacketSize;
     XUH_Status status = check_format(host, audio, device->interfaces[ac].number, &audio->clockIndex);
     if (status != XUH_OK) return status;
-    status = bind_iso(host, out, &audio->out);
+    /* The packet size of the same endpoints in each alternate setting. */
+    unsigned capacity[2] = {0, 0};
+    for (unsigned i = 0; i < device->interfaceCount; ++i) {
+        const XUH_InterfaceInfo *itf = &device->interfaces[i];
+        unsigned direction = itf->number == audio->capture ? IN_STREAM : OUT_STREAM;
+        if ((itf->number != audio->playback && itf->number != audio->capture) ||
+            itf->alternate < 1 || itf->alternate > MAX_ALTERNATES) continue;
+        Format *format = &audio->formats[direction][itf->alternate];
+        for (unsigned j = 0; j < itf->endpointCount; ++j) {
+            const XUH_EndpointInfo *ep = &itf->endpoints[j];
+            if (ep->address == (direction == IN_STREAM ? in : out)->address && ep->attributes == ISO_ASYNC)
+                format->capacity = ep->maxPacketSize;
+        }
+        /* An alternate setting without the data endpoint cannot stream. */
+        if (!format->capacity) format->subslot = 0;
+        if (format->subslot && format->capacity > capacity[direction]) capacity[direction] = format->capacity;
+        if (format->subslot)
+            printf("UAC2: %s alternate %u, %u-byte subslots, %u bits, %u-byte packets\n",
+                   direction == IN_STREAM ? "IN" : "OUT", (unsigned)itf->alternate, format->subslot,
+                   format->bits, format->capacity);
+    }
+    status = audio_select(audio, 1, 1);
     if (status != XUH_OK) return status;
-    status = bind_iso(host, in, &audio->in);
+    status = bind_iso(host, out, capacity[OUT_STREAM], &audio->out);
+    if (status != XUH_OK) return status;
+    status = bind_iso(host, in, capacity[IN_STREAM], &audio->in);
     if (status != XUH_OK) return status;
     printf("UAC2: clock %u, OUT %02x IN %02x feedback %02x\n",
            audio->clockIndex >> 8, out->address, in->address, fb->address);
-    return bind_iso(host, fb, &audio->feedback);
+    return bind_iso(host, fb, fb->maxPacketSize, &audio->feedback);
 }
 
-XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned interfaces)
+XUH_Status audio_select(Audio *audio, unsigned playback, unsigned capture)
 {
-    if (audio->capacity < (rate / MICROFRAMES + 1) * FRAME_BYTES)
+    if (playback < 1 || playback > MAX_ALTERNATES || capture < 1 || capture > MAX_ALTERNATES ||
+        !audio->formats[OUT_STREAM][playback].subslot || !audio->formats[IN_STREAM][capture].subslot)
         return XUH_ERR_UNSUPPORTED;
+    audio->alternate[OUT_STREAM] = playback;
+    audio->alternate[IN_STREAM] = capture;
+    return XUH_OK;
+}
+
+XUH_Status audio_clock(Audio *audio, XUH_Host *host, unsigned rate)
+{
     /* XCORE and UAC2 both use little-endian sample rates. */
     uint32_t readback;
     unsigned received;
@@ -137,12 +178,45 @@ XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned int
     if (status != XUH_OK) return status;
     if (received != sizeof(readback) || readback != rate) return XUH_ERR_PROTOCOL;
     audio->rate = rate;
+    return XUH_OK;
+}
+
+XUH_Status audio_mixer_loop(const Audio *audio, XUH_Host *host)
+{
+    /* The mixer unit and the output channel map of lib_xua, with eight
+     * mixes. The inputs of a mix are the playback channels, then the
+     * analogue inputs. A mixer node is input * MIXES + mix. The sources of
+     * an output are the same inputs, then the mixes. */
+    enum { MIXER_UNIT = 60, OUTPUT_MAP = 51, MIXER_CONTROL = 1, MIXES = 8, SILENT = 0x8000 };
+    static const struct { uint16_t unit, value, data; } requests[] = {
+        {MIXER_UNIT, MIXER_CONTROL << 8 | (0 * MIXES + 0), SILENT},    /* No playback channel 1 in mix 1 */
+        {MIXER_UNIT, MIXER_CONTROL << 8 | (CHANNELS * MIXES + 0), 0},  /* Analogue input 1 in mix 1, 0 dB */
+        {OUTPUT_MAP, 0, 2 * CHANNELS},                                 /* Analogue output 1 from mix 1 */
+    };
+    for (unsigned i = 0; i < sizeof(requests) / sizeof(requests[0]); ++i) {
+        XUH_Status status = XUH_Host_ControlOut(host, 0x21, CUR, requests[i].value,
+                                                requests[i].unit << 8 | (audio->clockIndex & 0xff),
+                                                (const uint8_t *)&requests[i].data, 2);
+        if (status != XUH_OK) return status;
+    }
+    return XUH_OK;
+}
+
+XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned interfaces)
+{
+    for (unsigned direction = OUT_STREAM; direction <= IN_STREAM; ++direction) {
+        const Format *format = audio_format(audio, direction);
+        if (format->capacity < (rate / MICROFRAMES + 1) * CHANNELS * format->subslot)
+            return XUH_ERR_UNSUPPORTED;
+    }
+    XUH_Status status = audio_clock(audio, host, rate);
+    if (status != XUH_OK) return status;
     if (interfaces & AUDIO_CAPTURE) {
-        status = set_alt(host, audio->capture, 1);
+        status = set_alt(host, audio->capture, audio->alternate[IN_STREAM]);
         if (status != XUH_OK) return status;
     }
     if (interfaces & AUDIO_PLAYBACK) {
-        status = set_alt(host, audio->playback, 1);
+        status = set_alt(host, audio->playback, audio->alternate[OUT_STREAM]);
         if (status != XUH_OK && (interfaces & AUDIO_CAPTURE)) set_alt(host, audio->capture, 0);
     }
     return status;
