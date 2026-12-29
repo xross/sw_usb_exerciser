@@ -134,10 +134,14 @@ If a sibling ``lib_xuh`` already exists, check its revision before building.
 The tested device uses ``sw_usb_audio`` at ``f5bd9db``, ``lib_xua`` at
 ``12b412c3``, ``lib_board_support`` v1.5.0 and ``lib_xud`` v4.0.1.
 
-Set ``SW_USB_AUDIO`` to the absolute path of the device checkout. Build
-the digital loopback images::
+Set ``SW_USB_AUDIO`` to the absolute path of the device checkout.
+XCommon CMake stores pre-compilation analysis in the application source
+directory. Before changing the device flags, save the previous image and
+clear the generated analysis for this target, even if you use a different
+CMake build directory. Build the digital loopback images::
 
     app="$SW_USB_AUDIO/app_usb_aud_xk_316_mc"
+    cmake -E rm -rf "$app/.build_2AMi8o8xxxxxx"
     cmake -G "Unix Makefiles" -S "$app" -B "$app/build" "-DEXTRA_BUILD_FLAGS=-DI2S_LOOPBACK=1;-DUSB_LOOPBACK=0"
     xmake -C "$app/build" -j3 2AMi8o8xxxxxx
     cmake -G "Unix Makefiles" -S . -B build -DUAC2_LOOPBACK=ON
@@ -158,6 +162,7 @@ The test loads the device into RAM and starts the host with xSCOPE.
 To run with the normal device firmware, rebuild both images in
 the same directories and select duplex mode::
 
+    cmake -E rm -rf "$app/.build_2AMi8o8xxxxxx"
     cmake -S "$app" -B "$app/build" -DEXTRA_BUILD_FLAGS=
     xmake -C "$app/build" -j3 2AMi8o8xxxxxx
     cmake -S . -B build -DUAC2_LOOPBACK=OFF
@@ -201,6 +206,7 @@ without USB. This audio must continue when USB streams start and stop. For
 this check, build a device image with eight mixes and without
 ``I2S_LOOPBACK``, and give its path in ``XUH_MIXER_DEVICE_XE``::
 
+    cmake -E rm -rf "$app/.build_2AMi8o8xxxxxx"
     cmake -G "Unix Makefiles" -S "$app" -B "$app/build_mixer" -DEXTRA_BUILD_FLAGS=-DMAX_MIX_COUNT=8
     xmake -C "$app/build_mixer" -j3 2AMi8o8xxxxxx
 
@@ -226,6 +232,7 @@ other formats, build a second device image with three alternate settings
 of each streaming interface, in a different build directory, and give its
 path in ``XUH_FORMAT_DEVICE_XE``::
 
+    cmake -E rm -rf "$app/.build_2AMi8o8xxxxxx"
     cmake -G "Unix Makefiles" -S "$app" -B "$app/build_formats" "-DEXTRA_BUILD_FLAGS=-DI2S_LOOPBACK=1;-DUSB_LOOPBACK=0;-DOUTPUT_FORMAT_COUNT=3;-DSTREAM_FORMAT_OUTPUT_3_RESOLUTION_BITS=24;-DHS_STREAM_FORMAT_OUTPUT_3_SUBSLOT_BYTES=3;-DINPUT_FORMAT_COUNT=3;-DSTREAM_FORMAT_INPUT_2_RESOLUTION_BITS=16;-DSTREAM_FORMAT_INPUT_3_RESOLUTION_BITS=24;-DHS_STREAM_FORMAT_INPUT_3_SUBSLOT_BYTES=3"
     xmake -C "$app/build_formats" -j3 2AMi8o8xxxxxx
 

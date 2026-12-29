@@ -34,12 +34,16 @@ def build_images(job, suite):
     target = suite["target"]
     image = app / "bin" / target / f"{app.name}_{target}.xe"
     for name, variant in suite["images"].items():
-        # XCommon writes all variants of the same target to the same file.
-        # Never accept the previous image if a build did not produce one.
+        # XCommon CMake also writes pre-compilation analysis into the source
+        # tree. A new CMake build directory alone can reuse another variant's
+        # XC analysis, even when the compiler definitions have changed.
+        directory = WORK / f"build-{name}"
         image.unlink(missing_ok=True)
-        build(app, WORK / f"build-{name}", jobs,
-              ["-DEXTRA_BUILD_FLAGS=" + ";".join(variant["flags"])], target)
+        build(app, directory, jobs, ["-DEXTRA_BUILD_FLAGS=" + ";".join(variant["flags"])], target)
         shutil.copyfile(image, WORK / f"{name}.xe")
+        analysis = app / f".build_{target}"
+        if analysis.exists():
+            analysis.rename(directory / analysis.name)
     revisions = job["sources"].copy()
     for side in ("host", "device"):
         for repo in sorted((WORK / side).glob("lib_*")):

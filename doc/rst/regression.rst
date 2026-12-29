@@ -266,6 +266,8 @@ The test PC keeps the job in ``~/usb-run.XXXXXXXX``. The printed job
 name identifies both the build and the run report:
 
 * ``<job>/build-*.log`` contains the CMake and compiler output.
+  The runner moves the generated ``.build_<target>`` directory into each
+  device build directory so the next image gets its own XC analysis.
   ``<job>/revisions.json`` records the source and library commits.
 * ``<report_dir>/test-report/<job>/index.html`` lists the cases and
   links to the session reports, JUnit XML and revisions.
