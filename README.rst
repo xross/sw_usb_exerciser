@@ -483,9 +483,9 @@ Test plan and test report
 =========================
 
 ``doc/rst/testplan.rst`` contains the requirements for the device and the
-test specifications of the regression. ``tests/test_regression.py`` has
+test specifications of the regression. ``tests/uac2/test_regression.py`` has
 one test for each implemented specification, and
-``tests/test_trace_recovery.py`` checks the trace checker without hardware.
+``tests/uac2/test_trace_recovery.py`` checks the trace checker without hardware.
 A ``testplan`` marker gives each test the ID of its specification. A
 specification can set ``:rate:`` to select the sample rates of its test.
 

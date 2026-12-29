@@ -3,8 +3,8 @@ from bisect import bisect_right
 from collections import Counter
 from struct import iter_unpack
 
-SOF, SETUP, IN, OUT = 0xa5, 0x2d, 0x69, 0xe1
-DATA0, DATA1, ACK, NAK = 0xc3, 0x4b, 0xd2, 0x5a
+from common.usb import ACK, DATA0, DATA1, IN, NAK, OUT, SETUP, SOF, ack_gap_ns, microframes, packets
+
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
 PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
 CHANNELS = 8
@@ -46,13 +46,6 @@ class Signal:
 
     def frame(self, sample):
         return (sample >> self.shift) & self.mask
-
-
-def microframes(seconds):
-    """Microframes in a stream. The length is a whole number of milliseconds."""
-    total = round(seconds * 8000)
-    assert abs(seconds * 8000 - total) < 1e-6 and total % 8 == 0, "Use a whole number of milliseconds"
-    return total
 
 
 class Schedule:
@@ -279,30 +272,6 @@ class Schedule:
             f"EP {ep:02x} microframe {index}: expected {target} us, got {offset/60:.3f} us")
 
 
-def packets(path):
-    # Keep reset/chirp and shutdown events in the trace. Check the complete
-    # packet sequence, including any bus events between packets.
-    high_speed = False
-    seen_packet = False
-    event = None
-    with path.open() as trace:
-        for line, row in enumerate(trace, 1):
-            start, _, status, events, raw = row.rstrip("\n").split("\t")
-            if not raw:
-                if int(events) & 0x40000:  # BG_EVENT_USB_HIGH_SPEED
-                    high_speed = True
-                if seen_packet and (int(events) or int(status)):
-                    event = line
-                elif not seen_packet and int(status) & ~0x100:  # Ignore read timeouts
-                    print(f"Beagle before traffic: status {int(status):#x}, events {int(events):#x}")
-                continue
-            assert high_speed, f"Line {line}: missing high-speed negotiation"
-            assert not int(status), f"Line {line}: Beagle status {int(status):#x}"
-            assert event is None, f"Bus event during traffic at line {event}"
-            seen_packet = True
-            yield int(start), bytes.fromhex(raw)
-
-
 class Tone:
     """A tone on the first two channels, in blocks of 10 ms.
 
@@ -522,14 +491,6 @@ class AudioStream:
                 print(f"Beagle recovery: lost {self.lost}, muted {self.muted}, end tick {self.recovered}")
             print(f"Beagle: {self.silence} silent frames, {matched} matching samples, "
                   f"{self.tail} silent frames after the last playback frame")
-
-
-def ack_gap_ns(data, ticks):
-    # Estimate from start-to-start time, not the API's decoded byte duration.
-    # Direct high-speed link: 32 SYNC bits, stuffed PID/data/CRC, 8 EOP bits.
-    bits = "".join(f"{byte:08b}"[::-1] for byte in data)
-    stuffed = sum(len(run) // 6 for run in bits.split("0"))
-    return (ticks * 8 - 32 - len(bits) - stuffed - 8) / 0.48
 
 
 def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False):

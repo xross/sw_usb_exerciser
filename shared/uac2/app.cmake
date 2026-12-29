@@ -1,0 +1,5 @@
+set(APP_INCLUDES src ../shared/exerciser ../shared/uac2)
+set(APP_C_SRCS ../shared/uac2/exercise.c ../shared/uac2/uac2.c)
+set(XMOS_SANDBOX_DIR ${CMAKE_CURRENT_LIST_DIR}/../../..)
+include(${CMAKE_CURRENT_LIST_DIR}/../../deps.cmake)
+set(APP_COMPILER_FLAGS -O3 -g -report -mno-dual-issue -fxscope -Wall)

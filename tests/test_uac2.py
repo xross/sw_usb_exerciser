@@ -1,7 +1,7 @@
 """One session with settings from the environment. See README.rst."""
 import os
 
-import uac2_session
+from uac2 import session as uac2_session
 
 
 def test_uac2(tmp_path):

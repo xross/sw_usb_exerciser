@@ -4,7 +4,7 @@ from struct import pack
 
 import pytest
 
-from uac2_trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone, check_trace
+from .trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone, check_trace
 
 spec = pytest.mark.testplan
 
@@ -115,7 +115,7 @@ def test_feedback_sweep_is_strict():
 
 @spec("S_CHK_DIAG")
 def test_diagnostic_records_feedback_around_each_gap():
-    from report import GapMeasurements
+    from .report import GapMeasurements
     stream = {"start": 19}
     plan = Schedule("IN:14,FB:42,OUT:70", 0, "FB:sweep", 20)
     observer = GapMeasurements(stream, plan)
@@ -155,7 +155,7 @@ def test_out_sweep_bounds_silence_for_each_gap():
 
 @spec("S_CHK_DIAG")
 def test_diagnostic_records_silence_for_each_out_gap():
-    from report import GapMeasurements
+    from .report import GapMeasurements
     stream = {"start": 20}
     plan = Schedule("IN:14,FB:42,OUT:70", 0, "OUT:sweep", 5, recovery=True)
     observer = GapMeasurements(stream, plan)
@@ -176,7 +176,7 @@ def test_diagnostic_records_silence_for_each_out_gap():
 
 @spec("S_CHK_DIAG")
 def test_diagnostic_records_backward_step_and_later_gaps():
-    from report import GapMeasurements
+    from .report import GapMeasurements
     stream = {"start": 20}
     plan = Schedule("IN:14,FB:42,OUT:70", 0, "IN:sweep", 5, recovery=True)
     observer = GapMeasurements(stream, plan)

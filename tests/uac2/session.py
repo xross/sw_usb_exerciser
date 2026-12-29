@@ -3,8 +3,9 @@ import os
 from pathlib import Path
 import re
 
-from report import BUILDS, configuration, publish
-from uac2_trace import FORMATS, Schedule, check_trace, microframes
+from common.session import run_pair
+from .report import BUILDS, configuration, publish
+from .trace import FORMATS, Schedule, check_trace, microframes
 
 
 def bench(build):
@@ -25,10 +26,6 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     pair for all streams, or one pair for each rate. With ``mixer`` the host
     sets the mixer loop of the device and measures it across the streams.
     """
-    import Pyxrun  # Requires XTC Tools. The hardware-free tests must not.
-
-    host = os.environ["XUH_HOST_ADAPTER"]
-    device = os.environ["XUH_DEVICE_ADAPTER"]
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {44100, 48000, 88200, 96000, 176400, 192000}
     assert order or not (jitter or skip or split), "Set a schedule for jitter, missed transactions or split interfaces"
@@ -44,24 +41,17 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     base = [f"{rate}:{playback}:{capture}" for rate, (playback, capture) in zip(rates, formats)] if formats else rates
     rates, formats = rates * repeat, formats and [tuple(pair) for pair in formats] * repeat
     timeout = 15 + len(rates) * (seconds + 1)
-    assert host and device and host != device
     assert mode in ("duplex", "loopback", "analogue")
     assert mode == "analogue" or not schedule or all(schedule.last[ep] for ep in schedule.last), (
         "Only the analogue test can check a stream with one interface")
     assert not mixer or (mode == "analogue" and len(set(rates)) == 1), (
         "The mixer loop requires the analogue test and one sample rate")
     app = "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2"
-    host_xe = Path(__file__).resolve().parents[1] / app / "bin" / f"{app}.xe"
+    host_xe = Path(__file__).resolve().parents[2] / app / "bin" / f"{app}.xe"
     build = build or ("analogue" if mode == "analogue" else "reference")
     device_xe = Path(os.environ[BUILDS[build][0]])
-    assert host_xe.is_file() and device_xe.is_file()
-
-    def run_host():
-        marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
-        return Pyxrun.run(host_xe, adapter_id=host, timeout=timeout,
-                          appargs=[ms, repeat, *(["mixer"] if mixer else []), *args, *base],
-                          log_path=tmp_path / "host.log",
-                          until=marker)
+    marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
+    arguments = [ms, repeat, *(["mixer"] if mixer else []), *args, *base]
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
     config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split,
@@ -69,17 +59,8 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     trace = tmp_path / "beagle.tsv"
     error = None
     try:
-        with Pyxrun.Session(device_xe, device, timeout=timeout):
-            if "BEAGLE_SERIAL" not in os.environ:
-                assert run_host(), "Host did not report PASS"
-                return
-            from beagle_capture import capture
-
-            print(f"Beagle trace: {trace}")
-            serial = int(os.environ["BEAGLE_SERIAL"].replace("-", ""))
-            passed = capture(serial, trace, run_host)
-        check_trace(trace, mode, rates, seconds, schedule, formats, mixer)
-        assert passed, "Host did not report PASS"
+        run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
+                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer))
     except BaseException as exc:
         error = str(exc) or type(exc).__name__
         raise

@@ -3,6 +3,7 @@
 #include <string.h>
 #include <syscall.h>
 #include "uac2.h"
+#include "schedule.h"
 #ifdef UAC2_ANALOGUE
 #include <xcore/channel.h>
 #include "meter.h"
@@ -71,7 +72,7 @@ enum { FIXED, EXTREME, MOVE_IN, MOVE_OUT, MOVE_FB, RANDOM, SWEEP };
  * omission of 1..128 consecutive IN or OUT transactions, starting at
  * index 160. A feedback sweep omits 1..128 polls (1..128 ms) and uses
  * 1200-microframe windows. */
-enum { GAP_SWEEP = 129, GAP_PERIOD = 300, GAP_START = 160, GAP_TOTAL = 128 * 129 / 2 };
+enum { GAP_PERIOD = 300 };
 enum { FB_GAP_PERIOD = 1200, FB_SWEEP_SECONDS = 20, SWEEP_SECONDS = 5 };
 /* skip, at and count give the sweep or the first omission. gap_at and
  * gap_count give the omission of each endpoint. With end set, an omission
@@ -97,54 +98,48 @@ static unsigned omitted(unsigned ep)
  * polls must not change the sequence for any of the other slots. */
 static unsigned position(unsigned ep, unsigned index)
 {
-    if (index < plan.prime) return ep == CAPTURE ? 8 : ep == PLAYBACK ? 49 : 90;
+    if (index < plan.prime)
+    {
+        return ep == CAPTURE ? 8 : ep == PLAYBACK ? 49 : 90;
+    }
     index -= plan.prime;
     unsigned early = index & 1 ? 90 : 8;
-    switch (plan.profile) {
+    switch (plan.profile)
+    {
     case EXTREME:
         return ep == FEEDBACK ? 49 : ep == CAPTURE ? early : 98 - early;
     case MOVE_IN:
     case MOVE_OUT:
-        if (ep == (plan.profile == MOVE_IN ? PLAYBACK : CAPTURE)) return 49;
+        if (ep == (plan.profile == MOVE_IN ? PLAYBACK : CAPTURE))
+        {
+            return 49;
+        }
         return ep == FEEDBACK ? 98 - early : early;
     case MOVE_FB:
         return ep == FEEDBACK ? ((index & 8) ? 112 : 8) : ep == PLAYBACK ? 75 : 35;
-    case RANDOM: {
-        unsigned x = (index + plan.seed) * 0x9e3779b9u;
-        x ^= x >> 16;
-        x *= 0x85ebca6bu;
-        x ^= x >> 13;
-        unsigned slot = (ep + (x & 1 ? 1 : 2) * ((x >> 1) % 3)) % 3;
-        if (x & 1) slot = 2 - slot;
-        return 8 + 36 * slot + ((x >> (slot * 8)) & 255) % 13;
-    }
-    case SWEEP: {
-        unsigned slot = (index + ep * 29) % 87;
-        return 8 + slot;
-    }
+    case RANDOM:
+        return random_offset(ep, index, plan.seed);
+    case SWEEP:
+        return 8 + (index + ep * 29) % 87;
     default:
-        return plan.offset[ep] + (((index ^ (index >> 3)) & 1) ? plan.jitter : -plan.jitter);
+        return jittered_offset(index, plan.offset[ep], plan.jitter);
     }
 }
 
 static int submit(Statistics *s, unsigned endpoint, XUH_Ep ep, uint32_t *data, unsigned length)
 {
     if (!plan.offset[endpoint])
+    {
         return endpoint == PLAYBACK ? XUH_SubmitOut(ep, (uint8_t *)data, length)
                                     : XUH_SubmitIn(ep, (uint8_t *)data);
+    }
 
     unsigned period = endpoint == FEEDBACK ? FB_PERIOD : 1;
     /* The data endpoints start on the next SOF. Only feedback has to wait
      * for the frame boundary; delaying capture can overflow the DUT FIFO. */
-    unsigned align = endpoint == FEEDBACK ? -(plan.start + plan.first[endpoint]) & (FB_PERIOD - 1u) : 0;
-    unsigned index = plan.first[endpoint] + s->count * period;
-    if (plan.gap_count[endpoint] == GAP_SWEEP) {
-        unsigned window = endpoint == FEEDBACK ? FB_GAP_PERIOD : GAP_PERIOD;
-        index = s->count ? s->target - plan.start - align + period : 0;
-        if (index % window == GAP_START && index / window < 128)
-            index += period * (index / window + 1);
-    } else if (index >= plan.gap_at[endpoint]) index += period * plan.gap_count[endpoint];
-    index += align;
+    unsigned window = endpoint == FEEDBACK ? FB_GAP_PERIOD : GAP_PERIOD;
+    unsigned index = service_index(plan.start, plan.first[endpoint], period, s->count, s->target,
+                                   plan.gap_at[endpoint], plan.gap_count[endpoint], window);
     s->target = plan.start + index;
     unsigned us = position(endpoint, index);
     return XUH_SubmitIsoAt(ep, (uint8_t *)data, length, s->target, us * 100);
