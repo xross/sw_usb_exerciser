@@ -82,6 +82,10 @@ def run_tests(job, suite):
     env = environment(job, suite)
     command = [sys.executable, "-m", "pytest", job["suite"], "-v", "--tb=short", *job["pytest"],
                "--junitxml=pytest_result.xml", f"--basetemp={WORK / 'tmp'}"]
+    # An SSH session can run during a macOS maintenance wake. If the Mac
+    # sleeps again, the analyser's native USB read can block indefinitely.
+    if sys.platform == "darwin":
+        command = ["/usr/bin/caffeinate", "-is", *command]
     if "host_adapter" in bench:
         env.update(XUH_HOST_ADAPTER=bench["host_adapter"], XUH_DEVICE_ADAPTER=bench["device_adapter"])
     if not env.get("XUH_HOST_ADAPTER") or not env.get("XUH_DEVICE_ADAPTER"):

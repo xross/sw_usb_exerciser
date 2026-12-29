@@ -1,5 +1,6 @@
 """Capture USB 2.0 traffic while a bounded host test runs."""
 from multiprocessing import get_context
+from time import monotonic
 
 
 def capture(serial, path, run_host):
@@ -18,12 +19,18 @@ def capture(serial, path, run_host):
         except EOFError as exc:
             raise RuntimeError("Beagle setup failed") from exc
         passed = run_host()
-        parent.send("stop")
+        try:
+            parent.send("stop")
+        except BrokenPipeError:
+            pass  # The reader may already have reported a capture failure.
         reader.join(3)
+        log = path.with_suffix(".log")
+        lines = log.read_text().splitlines() if log.exists() else []
+        detail = f"{lines[-1]}; " if lines else ""
         if reader.is_alive():
-            raise TimeoutError(f"Beagle did not stop; partial trace: {path}")
+            raise TimeoutError(f"Beagle did not stop; {detail}partial trace: {path}")
         if reader.exitcode:
-            raise RuntimeError(f"Beagle capture failed; partial trace: {path}")
+            raise RuntimeError(f"Beagle capture failed; {detail}partial trace: {path}")
         return passed
     finally:
         parent.close()
@@ -57,20 +64,56 @@ def _record(serial, path, control):
         checked(bg.bg_usb2_target_config, handle, bg.BG_USB2_AUTO_SPEED_DETECT)
         checked(bg.bg_usb_configure, handle, bg.BG_USB_CAPTURE_USB2, bg.BG_USB_TRIGGER_MODE_IMMEDIATE)
         checked(bg.bg_usb2_hw_filter_config, handle, bg.BG_USB2_HW_FILTER_SELF)
-        buffer = bg.array_u08(1100)
-        with path.open("w") as trace:
+        capacity = checked(bg.bg_host_buffer_size, handle, 0)
+        log_path = path.with_suffix(".log")
+        with path.open("w", buffering=1024 * 1024) as trace, log_path.open("w", buffering=1) as log:
             checked(bg.bg_enable, handle, bg.BG_PROTOCOL_USB)
             try:
-                control.send("ready")
-                while True:
-                    n, status, events, start, duration, _, data = bg.bg_usb2_read(handle, buffer)
-                    if n < 0:
-                        raise RuntimeError(bg.bg_status_string(n))
-                    if n or events or status != bg.BG_READ_TIMEOUT:
-                        trace.write(f"{start}\t{duration}\t{status}\t{events}\t{data[:n].tobytes().hex()}\n")
-                    if not n and control.poll():
-                        break
+                _stream(bg, handle, capacity, control, trace, log)
+            except Exception as exc:
+                print(exc, file=log)
+                raise
             finally:
                 checked(bg.bg_disable, handle)
     finally:
         bg.bg_close(handle)
+
+
+def _stream(bg, handle, capacity, control, trace, log):
+    buffer = bg.array_u08(1100)
+    payload = memoryview(buffer)
+    packets = size = peak = 0
+    started = monotonic()
+    next_sample = started
+    print(f"Capture enabled, host buffer {capacity} B; waiting for first read", file=log)
+    control.send("ready")
+    while True:
+        n, status, events, start, duration, _, _ = bg.bg_usb2_read(handle, buffer)
+        if n < 0:
+            raise RuntimeError(f"bg_usb2_read: {bg.bg_status_string(n)}")
+        idle = not n and status == bg.BG_READ_TIMEOUT
+        if not idle or events:
+            trace.write(f"{start}\t{duration}\t{status}\t{events}\t{payload[:n].hex()}\n")
+        packets += bool(n)
+        size += n
+        # A bus event can precede queued packets. Wait for an idle timeout,
+        # which can itself include a suspend or disconnect event.
+        stopping = idle and control.poll()
+        now = monotonic()
+        if now >= next_sample or stopping or status & bg.BG_READ_USB_END_OF_CAPTURE:
+            used = bg.bg_host_buffer_used(handle)
+            rc, state, _, _, remaining, _ = bg.bg_usb2_capture_status(handle)
+            if min(used, rc) < 0:
+                raise RuntimeError(f"Beagle buffer query: {bg.bg_status_string(min(used, rc))}")
+            peak = max(peak, used)
+            print(f"{now - started:.2f}s: {packets} packets, {size} bytes, host {used}/{capacity} B "
+                  f"(sampled peak {peak} B), analyser pending {remaining} KB, state {state}", file=log)
+            if state == bg.BG_CAPTURE_STATUS_TRANSFER:
+                raise RuntimeError("Beagle hardware buffer full")
+            next_sample = now + 1
+        if status & bg.BG_READ_USB_END_OF_CAPTURE:
+            raise RuntimeError("Unexpected end of Beagle capture")
+        if status & bg.BG_READ_USB_TRUNCATION_MODE:
+            raise RuntimeError("Beagle truncated packet data")
+        if stopping:
+            return

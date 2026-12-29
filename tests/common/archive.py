@@ -33,6 +33,9 @@ def archive(source, root, config, error, template, index_trace):
     if log.exists():
         shutil.copyfile(log, out / "host.log")
         summary["host"] = log.read_text(errors="replace")[-64000:]
+    if (source / "beagle.log").exists():
+        shutil.copyfile(source / "beagle.log", out / "beagle.log")
+        summary["captureLog"] = "beagle.log"
     if trace.exists():
         with trace.open("rb") as src, gzip.open(out / "beagle.tsv.gz", "wb", compresslevel=1) as dst:
             shutil.copyfileobj(src, dst, 1024 * 1024)

@@ -274,6 +274,11 @@ name identifies both the build and the run report:
 * ``<report_dir>/<session>/index.html`` shows the host log, timing
   charts and packet viewer when a capture is available. Select a chart
   bar or the first failure to inspect the packets.
+* **Capture log** opens ``beagle.log``. It shows the elapsed time,
+  packet and byte counts, host buffer use and analyser status. The
+  counts include USB headers and exclude idle timeouts. The log samples
+  the buffers about once a second and at shutdown. A low sampled peak
+  does not exclude a brief increase between samples.
 
 For offline use, keep the run directory and its session directories in
 the same relative locations. For a remote bench, you can instead serve
@@ -313,7 +318,15 @@ Troubleshooting
     Check the Beagle serial number, API path and analysis cable. Close
     other applications that use the analyser. Check the target port
     direction, external VBUS and free disk space. Keep the test PC awake.
+    On macOS the runner uses ``caffeinate -is`` for the duration of
+    pytest. For a manual run, prefix the pytest command with
+    ``caffeinate -is`` on the test Mac. Use ``pmset -g log`` to compare
+    sleep times with the end of an incomplete trace.
     Inspect the session error and host log before repeating one case.
+    If the reader stalls, compare the last capture log entry with the
+    expected duration. A full USB 480 hardware buffer stops real-time
+    capture. The runner fails the test on this status, packet truncation
+    or an unexpected end of capture, even if the host reports a pass.
 
 **No tests, skipped tests or incomplete regression**
     Preview the selection with ``--collect-only`` locally. Check the

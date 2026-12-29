@@ -52,6 +52,7 @@ const failure=s.failureTick;
 $('overview').innerHTML=`${s.error?`<section class="bad">${esc(s.error)} ${failure!=null?jump(failure,'First failure'):''}</section>`:''}
 <section><div class="bar"><strong>${s.pages.length?`${s.packets.toLocaleString()} packets · ${s.sof.toLocaleString()} SOFs · ${s.naks} control NAKs`:'No packet capture'}</strong>
 <span class="spacer"></span><a href="summary.json">JSON</a>${s.host?'<a href="host.log">Host log</a>':''}
+${s.captureLog?'<a href="beagle.log">Capture log</a>':''}
 ${s.pages.length?'<a href="beagle.tsv.gz">Raw trace ↓</a><a href="#viewer">Explore packets ↓</a>':''}</div>
 <p class="muted">8 channels · ${esc(s.subslots||'32-bit subslots')} · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')}${s.split?' · interfaces '+esc(s.split):''}${s.mixer?' · mixer loop':''} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
 ${(s.issues||[]).slice(0,10).map(([t,x])=>jump(t,`${t}: ${x}`)).join(' ')}</section>`;
