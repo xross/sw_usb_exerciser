@@ -59,9 +59,9 @@ For a short check, run one digital loopback session at 48 kHz::
 Open the **Run report** path or URL printed at the end.
 Select a hardware test to inspect its capture.
 
-The standard suite has **238 cases**: 210 hardware sessions and 28 checker
+The standard suite has **245 cases**: 216 hardware sessions and 29 checker
 tests. Allow more than an hour, plus build time. The optional
-latency limit adds 12 sessions for a total of 250 cases.
+latency limit adds 12 sessions for a total of 257 cases.
 
 * `Runner guide <doc/rst/regression.rst>`__: bench setup, command options,
   test selection, reports and troubleshooting.
@@ -468,6 +468,14 @@ no restart between gaps. FIFO occupancy can depend on earlier gaps. Use
 ``IN:4000:N`` for a separate test of a single gap. The report lists each
 gap and links to forward and backward frame steps. The diagnostic scan
 continues after the first error. A backward step always fails the test.
+
+``IN:overflow`` uses the same gaps and also checks that the first packet
+after each gap continues the ramp. The regression combines this check
+with the ``sweep`` schedule. The first IN token after a gap visits all
+87 positions from 8 to 94 µs after SOF. To run just this check::
+
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop -- \
+        -k test_capture_overflow
 
 ``OUT:sweep`` omits N OUT transactions at the same positions. This gives
 40000 IN, 31664 OUT and 5000 feedback transactions. For each gap the

@@ -136,6 +136,13 @@ def test_in_gap_sweep(uac2, rate):
     uac2([rate], seconds=5, order=FIXED, skip="IN:sweep", recovery=1)
 
 
+@spec("S_IN_OVERFLOW")
+def test_capture_overflow(uac2, rate):
+    # Resumes are 301 microframes apart, so the 87-position token sweep
+    # visits every offset before it repeats a resume position.
+    uac2([rate], seconds=5, order="sweep", prime=80, skip="IN:overflow", recovery=1)
+
+
 @spec("S_OUT_SWEEP")
 def test_out_gap_sweep(uac2, rate):
     uac2([rate], seconds=5, order=FIXED, skip="OUT:sweep", recovery=1)

@@ -612,8 +612,8 @@ trace checker measures the offset of each token from SOF.
 Missed service tests
 ====================
 
-Each test in this section uses fixed positions: IN at 14 µs, feedback at
-42 µs and OUT at 70 µs. A test that omits IN or OUT transactions permits one
+Unless specified otherwise, the positions are fixed: IN at 14 µs, feedback
+at 42 µs and OUT at 70 µs. A test that omits IN or OUT transactions permits one
 type of discontinuity, from the start of the gap until 5 ms (40 microframes)
 after the host sends the next transaction on that endpoint. Outside this
 window the checks are strict.
@@ -675,6 +675,35 @@ window the checks are strict.
 
    Pass criteria: as :need:`S_LATE_IN` for each gap, with a limit
    of the frames of N + 32 packets. The host gets 31744 IN transactions.
+
+.. test-spec:: Keep the armed capture packet across FIFO overflow
+   :id: S_IN_OVERFLOW
+   :status: implemented
+   :tags: recovery, capture, timing
+   :specifies: R_IN_GAP, R_TIMING
+
+   Combine the gaps of :need:`S_IN_SWEEP` with the token positions of
+   :need:`S_POSITION`. Playback continues. The first IN tokens after
+   successive gaps are 301 microframes apart. They visit all 87 positions
+   from 8 to 94 µs after SOF. This varies the time of completion relative
+   to the next FIFO write.
+
+   Pass criteria: apply :need:`S_IN_SWEEP` and check the sample ramp at
+   every resume. Packet 0, the first IN packet after the gap, must continue
+   the ramp without loss. Loss is permitted only at packet boundaries:
+
+   * Before packet 3 if the device returns the armed packet and both
+     packets that followed it.
+   * Before packets 1 and 2 if the device skips one packet, returns the
+     third retained packet and then returns new data.
+   * Before packet 1 only if the device returns the armed packet followed
+     by a contiguous pair of newer packets.
+
+   A short gap can have no loss. Each gap of at least 32 missed polls
+   must cause loss. Even at 44.1 kHz, the reference FIFO cannot hold
+   32 packets. Silence, repeated frames and backward steps are failures.
+   The capture shows the packets on the bus. The decouple simulator test
+   controls the exact instant at which the device processes a completion.
 
 .. test-spec:: Sweep of 1 to 128 missed OUT transactions
    :id: S_OUT_SWEEP
@@ -871,7 +900,10 @@ They do not use hardware.
    The checker must reject a frame step without recovery mode, a repeated
    frame after an IN gap, a frame step after an OUT gap, silence that is
    later than 5 ms after the gap, silence that is more than the limit, and
-   silence or a frame step during a feedback sweep.
+   silence or a frame step during a feedback sweep. For capture overflow,
+   check the three permitted sequences across a counter wrap. Reject a
+   replaced packet, a step within a packet, loss at the wrong boundary,
+   an incorrect skip before a second loss and a long gap with no loss.
 
 .. test-spec:: Checker requires each playback frame to return
    :id: S_CHK_END
@@ -918,8 +950,9 @@ They do not use hardware.
 
    The sweep diagnostics must record silent frames and their microframes
    for an OUT gap, forward and backward frame steps for an IN gap, and the
-   feedback values around a feedback gap. They must continue with the gaps
-   that follow an error.
+   feedback values around a feedback gap. For the capture overflow test,
+   record the offset of the first IN token after each gap and the expected
+   and actual first frame numbers. Continue with the gaps after an error.
 
 ***********
 Not covered

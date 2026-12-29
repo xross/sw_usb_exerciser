@@ -8,13 +8,9 @@ When the procedure and pass criteria for a test are agreed, add it to the
 USB Audio Class 2
 *****************
 
-* **Capture overflow with a completion in flight.** Pause IN polling while
-  playback continues. Vary the time of the next IN token around FIFO
-  overflow. Use the Beagle capture and the sample ramp to check which
-  packet the device sends first and which packets follow it. Check for a
-  second loss of audio, unexpected silence, repeated frames and frames in
-  the wrong order. Establish how to confirm that the device had a pending
-  completion when the FIFO overflowed.
+* **Capture completion timing.** The ``S_IN_OVERFLOW`` test checks the
+  packets on the bus. Establish how to confirm that a completion was
+  pending at overflow on the device without changing the interrupt timing.
 * **Extended soak.** Add an optional 30-minute run at each of the six
   sample rates. Check audio integrity and analyser capture completeness.
 * **Latency after recovery.** Measure how long it takes for the FIFO to

@@ -53,7 +53,8 @@ class Schedule:
     """Token offsets in microseconds. Each omission uses a stream-relative tick.
 
     ``skip`` names one omission, such as ``IN:4000:64``, a sweep, or two
-    omissions on different endpoints joined by ``+``. With ``end`` an omission
+    omissions on different endpoints joined by ``+``. ``IN:overflow`` adds
+    packet retention checks to the IN sweep. With ``end`` an omission
     can continue to the end of the stream, and capture has no limit for
     silence or lost frames after the omission starts.
 
@@ -123,6 +124,9 @@ class Schedule:
         assert all(b - a >= 24 for a, b in zip(times, times[1:])), "Allow 24 us between tokens"
         # Omissions that are not a sweep: endpoint -> (first microframe, transactions).
         self.omissions = {}
+        self.retention = skip == "IN:overflow"
+        if self.retention:
+            skip = "IN:sweep"
         self.sweep = skip in ("IN:sweep", "OUT:sweep", "FB:sweep")
         assert not self.end or (recovery and skip and not self.sweep), (
             "An omission at the end of a stream requires recovery checking")
@@ -321,6 +325,39 @@ class Tone:
                 f"Channel {ch}: peak {self.low[ch]}..{self.high[ch]}")
 
 
+class CaptureRetention:
+    """Check where the verified ramp can advance after an IN gap."""
+
+    def __init__(self, rate):
+        self.rate = rate
+        self.resumes = set()
+        self.steps = {}
+
+    def resume(self, at, expected):
+        assert expected > 0, f"No capture ramp before gap at {at}"
+        self.resumes.add(at)
+
+    def step(self, at, packet, frame_in_packet, lost):
+        # Number the armed packet 0. With no new packet after overflow,
+        # the FIFO returns A, B, C. With one new packet F it returns
+        # A, C, F. With two or more it returns A and the newest pair.
+        assert packet != 0, f"Armed packet changed: lost {lost} frames after gap at {at}"
+        assert frame_in_packet == 0, f"Frame step inside packet {packet} after gap at {at}"
+        steps = self.steps.setdefault(at, {})
+        steps[packet] = lost
+        assert tuple(steps) in ((1,), (3,), (1, 2)), f"Unexpected losses after gap at {at}: {steps}"
+        if packet == 2:
+            assert (self.rate - 1) // 8000 <= steps[1] <= self.rate // 8000 + 1, (
+                f"Expected one skipped packet before the second loss at {at}: {steps}")
+
+    def finish(self, gaps):
+        assert self.resumes == gaps.keys(), "Missing IN resume"
+        # Even at 44.1 kHz, 32 missed polls exceed the reference FIFO.
+        for at, missed in gaps.items():
+            if missed >= 32:
+                assert at in self.steps, f"No overflow loss after {missed} missed IN at {at}"
+
+
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
@@ -353,6 +390,9 @@ class AudioStream:
         self.loopback = loopback
         self.latency = None
         self.schedule = schedule
+        self.retention = CaptureRetention(rate) if schedule and schedule.retention else None
+        if self.retention:
+            assert loopback, "Capture retention requires a digital loopback stream"
         self.start = None
         self.nominal = round(rate * 65536 / 8000)
         self.last = {}
@@ -403,6 +443,8 @@ class AudioStream:
             # Recovery must end 5 ms after the last omission, unless the stream ends first.
             recover = length and at <= tick - self.start and (plan.end or tick - self.start < at + length + 40)
             missed_out, missed_in = plan.missed(PLAYBACK, at), plan.missed(CAPTURE, at)
+            if self.retention and length and tick - self.start == at + length:
+                self.retention.resume(at, self.frames[CAPTURE] - self.silence)
         if self.tone and ep == CAPTURE:
             index = tick - self.start
             if plan.first[CAPTURE] + Tone.SETTLE <= index < plan.last[CAPTURE] - Tone.GUARD:
@@ -444,6 +486,9 @@ class AudioStream:
                         if missed_in or plan.end:
                             gap = (signal.frame(samples[0]) - frame) % (signal.mask + 1)
                             if gap:
+                                if self.retention:
+                                    packet = tick - self.start - at - length
+                                    self.retention.step(at, packet, index - self.frames[CAPTURE], gap)
                                 self.lost += gap
                                 self.gap_loss[at] += gap
                                 limit = self.frames[PLAYBACK] if plan.end else (missed_in + 32) * (self.rate // 8000 + 1)
@@ -484,6 +529,8 @@ class AudioStream:
             print(f"Beagle: captured tone in {self.tone.blocks} blocks of 10 ms, crossings "
                   f"{self.tone.least[0]}..{self.tone.most[0]} and {self.tone.least[1]}..{self.tone.most[1]}")
         if self.loopback:
+            if self.retention:
+                self.retention.finish(self.schedule.gaps)
             assert self.silence <= self.silence_limit and self.silence < self.frames[CAPTURE]
             returned = self.frames[CAPTURE] - self.silence - self.muted - self.tail
             # With an omission at the end, the last frames need not return.

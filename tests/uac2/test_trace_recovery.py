@@ -85,6 +85,42 @@ def test_overflow_is_explicit_and_bounded():
 
 
 @spec("S_CHK_BOUND")
+def test_checker_requires_the_armed_packet_after_overflow():
+    plan = Schedule("sweep", 0, "IN:overflow", 5, recovery=True, prime=80)
+    resumes = [at + count for at, count in plan.gaps.items()]
+    assert {plan.position(CAPTURE, t) for t in resumes} == set(range(8, 95))
+    # The 32nd gap starts with a real packet armed. Start the ramp six
+    # frames before wrap so that the next retained packet crosses zero.
+    at, missed = list(plan.gaps.items())[31]
+
+    def replay(*packets):
+        stream = AudioStream(48000, True, plan)
+        stream.start = 0
+        stream.count[CAPTURE] = plan.before[31]
+        stream.frames[CAPTURE] = 131066
+        stream.frames[PLAYBACK] = 131400
+        for tick, data in enumerate(packets, at + missed):
+            stream.record(tick, 60 * plan.position(CAPTURE, tick), CAPTURE, data)
+        stream.retention.finish({at: missed})
+
+    # A, B, C, new data; A, C, new data; A, newest pair.
+    armed = pcm(131066)
+    replay(armed, pcm(0), pcm(6), pcm(204))
+    replay(armed, pcm(6), pcm(198), pcm(204))
+    replay(armed, pcm(192), pcm(198), pcm(204))
+    with pytest.raises(AssertionError, match="Armed packet changed"):
+        replay(pcm(186))
+    with pytest.raises(AssertionError, match="inside packet"):
+        replay(armed, pcm(0)[:96] + pcm(9)[:96])
+    with pytest.raises(AssertionError, match="Unexpected losses"):
+        replay(armed, pcm(0), pcm(198))
+    with pytest.raises(AssertionError, match="one skipped packet"):
+        replay(armed, pcm(12), pcm(198))
+    with pytest.raises(AssertionError, match="No overflow loss"):
+        replay(armed, pcm(0), pcm(6), pcm(12))
+
+
+@spec("S_CHK_BOUND")
 def test_underflow_requires_silence_then_exact_continuation():
     stream = after_gap("OUT")
     stream.record(80, 480, CAPTURE, bytes(192))
@@ -223,11 +259,13 @@ def test_diagnostic_records_silence_for_each_out_gap():
 def test_diagnostic_records_backward_step_and_later_gaps():
     from .report import GapMeasurements
     stream = {"start": 20}
-    plan = Schedule("IN:14,FB:42,OUT:70", 0, "IN:sweep", 5, recovery=True)
+    plan = Schedule("sweep", 0, "IN:overflow", 5, recovery=True, prime=80)
     observer = GapMeasurements(stream, plan)
     for index, frame in [(159, 131066), (161, 0), (162, 18), (163, 12), (462, 24)]:
-        observer.observe(20 + index, pcm(frame))
+        observer.observe(20 + index, pcm(frame), 60 * plan.position(CAPTURE, index))
     first, second = stream["sweep"]
+    assert (first["expected"], first["first"], first["resumeOffset"]) == (0, 0, 3600)
+    assert (second["expected"], second["first"], second["resumeOffset"]) == (18, 24, 780)
     assert first["events"] == [[182, 12], [183, -12]]
     assert second["events"] == [[482, 6]]
 

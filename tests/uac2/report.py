@@ -59,7 +59,7 @@ class GapMeasurements:
         stream["sweep"] = []
         stream["sweepEndpoint"] = LABEL[schedule.skip]
 
-    def observe(self, tick, data):
+    def observe(self, tick, data, offset=None):
         index = tick - self.stream["start"]
         at, length = self.schedule.window(index)
         if length and (not self.case or self.case["missed"] != length):
@@ -72,6 +72,9 @@ class GapMeasurements:
             if self.case:
                 self.case["corrupt"] += 1
             return
+        if self.schedule.retention and self.case and self.case["tick"] == tick:
+            self.case.update(resumeOffset=offset, expected=self.expected,
+                             first=(int.from_bytes(data[:4], "little") >> 8) & 0x1ffff)
         for words in iter_unpack("<8I", data):
             if not any(words) and index >= self.schedule.seconds * 8000 - TAIL:
                 continue  # Playback has stopped. The strict check covers the end of the stream.
@@ -221,7 +224,7 @@ def index_trace(trace, out, summary, schedule):
                             current["gaps"].append([tick, flag])
                     last[ep] = tick, start
                     if ep == CAPTURE and measurement:
-                        measurement.observe(tick, data)
+                        measurement.observe(tick, data, offset)
                     elif ep == FEEDBACK and measurement and measurement.feedback and len(data) == 4:
                         measurement.poll(tick, int.from_bytes(data, "little"))
                     if len(group) != 2 or group[1][1] != DATA0:

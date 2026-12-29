@@ -219,6 +219,8 @@ Append one of these examples after ``--`` in the runner command:
      - ``-k 'test_late_capture or test_single_gap'``
    * - IN gap sweep at 96 kHz
      - ``-k test_in_gap_sweep --rate 96000``
+   * - Capture FIFO overflow with a moving IN token
+     - ``-k test_capture_overflow --rate 192000``
    * - OUT and feedback gap sweeps
      - ``-k 'test_out_gap_sweep or test_feedback_gap_sweep'``
    * - Gaps on both endpoints
@@ -246,8 +248,8 @@ least one hardware session::
 Time and disk space
 *******************
 
-The standard suite has 210 hardware sessions and 28 checker tests
-(238 cases). The optional checks add 12 hardware sessions (250 cases).
+The standard suite has 216 hardware sessions and 29 checker tests
+(245 cases). The optional checks add 12 hardware sessions (257 cases).
 Allow more than an hour plus build time. For comparison, an
 earlier 205-session run took 61 minutes and archived about 3.6 GB.
 One 48 kHz loopback session took 17 seconds. The current suite adds five
