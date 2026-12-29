@@ -6,6 +6,34 @@ sw_usb_exerciser: USB exerciser
 transaction timing, records traffic and compares it with the expected
 traffic. The first test suite is USB Audio Class 2 (UAC2).
 
+How it works
+************
+
+The UAC2 regression uses two XK-AUDIO-316-MC boards. One runs the USB
+host. The other runs the XMOS USB Audio Reference Design. The test PC
+controls both boards through their debug adapters. USB audio travels
+between the boards through a Beagle USB 480 analyser.
+
+**Once per run**, the runner builds two host applications and four device
+images. It builds all six even if you select only one hardware test.
+
+* ``app_xuh_uac2`` uses the ``reference`` device image for digital
+  loopback and the ``formats`` image for tests that change sample formats.
+* ``app_xuh_uac2_analogue`` uses the ``analogue`` image for tests of
+  one direction at a time and the ``mixer`` image for mixer tests.
+
+**For each hardware session**, pytest selects one host image and one
+device image. ``Pyxrun`` loads them into RAM and passes the host its
+settings as command-line arguments. These include the sample rates,
+stream duration, formats, token order, jitter and gaps. For example,
+the 48 kHz loopback test and the 192 kHz IN gap test use the same two
+images. Only the arguments change.
+
+**Two checks must pass.** The host checks the audio while it runs the
+test. The test PC then independently checks the USB requests, transaction
+timing and audio samples in the Beagle capture. See the
+`test bench guide <doc/rst/testbench.rst>`_ for the signal paths and checks.
+
 Run the regression
 ******************
 
@@ -28,9 +56,7 @@ For a short check, run one digital loopback session at 48 kHz::
     python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop -- \
         -k test_loopback --rate 48000
 
-The runner builds both host applications and all four device images,
-then runs pytest on the two boards. No manual build or adapter variables
-are necessary. Open the **Run report** path or URL printed at the end.
+Open the **Run report** path or URL printed at the end.
 Select a hardware test to inspect its capture.
 
 The standard suite has **238 cases**: 210 hardware sessions and 28 checker
@@ -46,13 +72,9 @@ latency limit adds 12 sessions for a total of 250 cases.
 UAC2 hardware
 =============
 
-``app_xuh_uac2`` tests eight-channel USB Audio Class 2 playback, capture
+The suite tests eight-channel USB Audio Class 2 playback, capture
 and explicit feedback at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
-It runs on an XK-AUDIO-316-MC as the USB host. The device is a second
-XK-AUDIO-316-MC running the XMOS USB Audio Reference Design.
-The test PC controls the two debug adapters. It does not carry USB audio.
-
-The application uses the non-blocking packet API in
+The host applications use the non-blocking packet API in
 `lib_xuh <https://github.com/xross/lib_xuh>`_. By default, the host schedules
 ready packets. The exerciser can also specify token order and timing,
 apply repeatable jitter and omit consecutive transactions. Each run
