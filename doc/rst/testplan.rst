@@ -202,8 +202,9 @@ Test bench
 Test specifications
 *******************
 
-A test specification has the status ``implemented`` when it has an
-automated test, and ``planned`` when it does not. A specification can set
+A test specification has the status ``implemented`` for a standard test,
+``optional`` for a test that requires an explicit option, and ``planned``
+when it has no automated test. A specification can set
 the ``rate`` field to select the sample rates of its test cases. Without
 this field, the test runs one time at each of the six rates. The table
 under `Test specification parameters`_ lists the specifications that set it.
@@ -809,7 +810,7 @@ Optional latency tests
 
 .. test-spec:: FIFO levels return after recovery
    :id: S_LATENCY
-   :status: implemented
+   :status: optional
    :tags: recovery, latency
    :specifies: R_LATENCY
 

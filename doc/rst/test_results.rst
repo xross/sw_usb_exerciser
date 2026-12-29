@@ -45,7 +45,8 @@ specifications by their status, then the test cases by their result.
      - No test case failed, but one or more were skipped. The totals count
        this status as Skipped.
    * - Not run
-     - There is no test case. A planned test specification has this status.
+     - There is no test case in this run. This includes optional tests
+       that were not selected.
 
 .. test-result-summary:: totals
    :separate-xfail:

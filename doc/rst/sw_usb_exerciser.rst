@@ -22,7 +22,7 @@ The document has three parts:
 A requirement has the status Pass only if all the test cases of its test
 specifications passed. Not run shows that a specification has no result. A
 planned specification has no automated test, thus its requirement shows
-Not run.
+Not run. An optional test also shows Not run unless the run includes it.
 
 .. toctree::
    :maxdepth: 2
