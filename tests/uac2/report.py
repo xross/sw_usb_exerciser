@@ -263,7 +263,7 @@ def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), sp
     used = [list(dict.fromkeys(FORMATS[pair[i]][0] for pair in formats or [(1, 1)])) for i in (0, 1)]
     subslots = " · ".join(f"{name} {', '.join(f'{size * 8}-bit' for size in sizes)} subslots"
                           for name, sizes in zip(("OUT", "IN"), used))
-    return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter,
+    return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter, latency=[],
                 seed=seed, skip=skip, split=split, formats=formats, build=build, mixer=mixer,
                 subslots=subslots if formats else "32-bit subslots",
                 firmware=os.getenv(BUILDS[build][1], "unknown"),
@@ -306,7 +306,7 @@ def main():
     plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end, a.split) if a.order else None
     failure = None
     try:
-        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan, formats, a.mixer)
+        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan, formats, a.mixer, config["latency"])
         marker = f"PASS: UAC2 {a.mode} {rates[0]} Hz, {len(rates)} streams, {microframes(a.seconds) // 8} ms each"
         assert marker in (a.source / "host.log").read_text(), "Missing host PASS"
     except Exception as exc:

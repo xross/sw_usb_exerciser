@@ -804,23 +804,30 @@ window the checks are strict.
    host gets 11744 feedback transactions. The session report shows the
    feedback value before each gap and the two values after it.
 
-Planned tests
-=============
-
-These specifications have no automated test at this time.
+Optional latency tests
+======================
 
 .. test-spec:: FIFO levels return after recovery
    :id: S_LATENCY
-   :status: planned
+   :status: implemented
    :tags: recovery, latency
    :specifies: R_LATENCY
 
-   Measure the delay from USB OUT to USB IN in the steady state. Cause one
-   IN gap or one OUT gap, wait for recovery, then measure the delay again.
-   Repeat to find drift. Do this for IN and OUT at each sample rate.
+   Use ``--latency-tolerance-frames N`` to run the IN and OUT sweeps again
+   at each sample rate. Select a non-negative tolerance in audio frames.
+   Without this option the regression reports the measurements but does
+   not make a decision about latency.
 
-   Pass criteria: the delay returns to its initial value within a specified
-   tolerance, and does not drift after repeated gaps.
+   Apply the data checks of :need:`S_IN_SWEEP` and :need:`S_OUT_SWEEP`.
+   For each verified frame, count the microframes from the OUT transaction
+   to the IN transaction. Compute the mean over all returned frames in
+   each 10 ms window. Multiply by the sample rate divided by 8000 to get
+   the delay in audio frames. This excludes changes in token position.
+   A round trip measures the combined delay, not each FIFO separately.
+
+   Pass criteria: for all 128 gaps, the mean over the 10 ms that starts
+   5 ms after service resumes must be within N frames of both the mean in
+   the 10 ms before the gap and the mean in the 10 ms before the first gap.
 
    The sweeps show that the FIFO levels change between gaps: the silence of
    one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
@@ -831,6 +838,17 @@ Test bench qualification
 
 These tests give the trace checker a constructed input with a known fault.
 They do not use hardware.
+
+.. test-spec:: Checker measures round-trip delay and detects drift
+   :id: S_CHK_LATENCY
+   :status: implemented
+   :tags: test-bench, latency
+   :specifies: R_CHECKER
+
+   Match frames across a counter wrap and a packet boundary. Exclude
+   silence. Vary token position and check both measurements. Reject a
+   repeated frame, a change greater than the limit at one gap and a
+   cumulative change greater than the limit across a sweep.
 
 .. test-spec:: Checker finds a transaction in an incorrect microframe
    :id: S_CHK_SCHED

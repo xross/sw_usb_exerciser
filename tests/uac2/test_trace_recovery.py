@@ -4,6 +4,7 @@ from struct import pack
 
 import pytest
 
+from .latency import Latency, check_recovery
 from .trace import AudioStream, CAPTURE, FEEDBACK, PLAYBACK, TAIL, Schedule, Tone, check_trace
 
 spec = pytest.mark.testplan
@@ -12,6 +13,50 @@ spec = pytest.mark.testplan
 def pcm(frame):
     return b"".join(pack("<8I", *((ch << 25) | (n << 8) for ch in range(1, 9)))
                     for n in range(frame, frame + 6))
+
+
+@spec("S_CHK_LATENCY")
+def test_latency_excludes_silence_and_tracks_packets_across_wrap():
+    stream = AudioStream(48000, True, seconds=1)
+    stream.latency = Latency(48000, 8000, None)
+    # Start three frames before the 17-bit counter wraps.
+    stream.frames[PLAYBACK] = stream.lost = 131069
+    first = pcm(131069)[:96] + pcm(0)[:96]
+    second = pcm(3)
+    stream.record(0, 600, PLAYBACK, first, 600)
+    stream.record(1, 600, PLAYBACK, second, 8100)
+    # One IN packet spans two OUT packets. Vary only the IN token position.
+    stream.record(8, 1200, CAPTURE, bytes(96) + first[:96], 61200)
+    stream.record(9, 600, CAPTURE, first[96:] + second[:96], 68100)
+    result = stream.latency.summary()
+    assert result["frames"] == 9
+    assert (result["min_us"], result["median_us"], result["max_us"]) == (1000, 1010, 1125)
+    assert result["mean_frames"] == 50
+    with pytest.raises(AssertionError, match="expected"):
+        stream.record(10, 600, CAPTURE, second, 75600)
+
+
+@spec("S_CHK_LATENCY")
+def test_latency_checks_local_and_cumulative_change():
+    plan = Schedule("IN:14,FB:42,OUT:70", 0, "IN:sweep", 5, recovery=True)
+    latency = Latency(48000, 40000, plan)
+    omitted = {tick for at, length in plan.gaps.items() for tick in range(at, at + length)}
+    for tick in range(8, 40000):
+        latency.send(tick, 1, tick - 8, (tick - 8) * 7500 + 4200)
+        if tick not in omitted:
+            latency.receive(tick, tick, tick * 7500 + 840)
+    result = latency.summary()
+    assert result["baseline"] == 48
+    check_recovery(result, 0)
+    # A series of individually acceptable changes must not move the baseline.
+    for i, gap in enumerate(result["recovery"]):
+        gap.update(before=48 + i, after=49 + i, drift=i + 1)
+    with pytest.raises(AssertionError, match="Gap 128"):
+        check_recovery(result, 1)
+    result = latency.summary()
+    result["recovery"][0].update(before=47, after=49, drift=1)
+    with pytest.raises(AssertionError, match="from before"):
+        check_recovery(result, 1)
 
 
 def after_gap(endpoint, recovery=True):

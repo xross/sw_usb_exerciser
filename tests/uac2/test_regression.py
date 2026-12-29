@@ -141,6 +141,12 @@ def test_out_gap_sweep(uac2, rate):
     uac2([rate], seconds=5, order=FIXED, skip="OUT:sweep", recovery=1)
 
 
+@pytest.mark.parametrize("endpoint", ["IN", "OUT"])
+@spec("S_LATENCY")
+def test_latency_after_recovery(uac2, rate, endpoint, latency_limit):
+    uac2([rate], seconds=5, order=FIXED, skip=f"{endpoint}:sweep", recovery=1, latency_limit=latency_limit)
+
+
 @spec("S_FB_SWEEP")
 def test_feedback_gap_sweep(uac2, rate):
     uac2([rate], seconds=20, order=FIXED, skip="FB:sweep")

@@ -4,6 +4,7 @@ from collections import Counter
 from struct import iter_unpack
 
 from common.usb import ACK, DATA0, DATA1, IN, NAK, OUT, SETUP, SOF, ack_gap_ns, microframes, packets
+from .latency import Latency
 
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
 PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
@@ -350,6 +351,7 @@ class AudioStream:
             self.silence_limit += (schedule.first[PLAYBACK] - schedule.first[CAPTURE]) * (rate // 8000 + 1)
         self.tail = 0
         self.loopback = loopback
+        self.latency = None
         self.schedule = schedule
         self.start = None
         self.nominal = round(rate * 65536 / 8000)
@@ -367,10 +369,10 @@ class AudioStream:
         self.tick = None
         self.tokens = []
 
-    def record(self, tick, offset, ep, payload):
+    def record(self, tick, offset, ep, payload, timestamp=None):
+        if self.start is None:
+            self.start = tick
         if self.schedule:
-            if self.start is None:
-                self.start = tick
             self.schedule.check(ep, self.count[ep], self.start, tick, offset)
         elif ep in self.last:
             assert tick - self.last[ep] == PERIOD[ep], (ep, self.last[ep], tick)
@@ -456,6 +458,10 @@ class AudioStream:
                     assert sample == expected, (
                         f"{self.rate} Hz microframe {tick}, EP {ep:02x} frame {index} "
                         f"channel {channel}: expected {expected:08x}, got {sample:08x}")
+                if self.latency and ep == CAPTURE:
+                    self.latency.receive(frame, tick - self.start, timestamp)
+            if self.latency and ep == PLAYBACK:
+                self.latency.send(self.frames[ep], size, tick - self.start, timestamp)
         self.frames[ep] += size
 
     def finish(self, seconds):
@@ -493,7 +499,7 @@ class AudioStream:
                   f"{self.tail} silent frames after the last playback frame")
 
 
-def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False):
+def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None):
     """``formats`` has the alternate settings of playback and capture for each stream.
 
     With ``mixer`` the host sets the clock and the mixer loop before the first stream.
@@ -590,8 +596,12 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
                         if current is None:
                             current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
                                                   mode == "analogue", formats[completed])
+                            if current.loopback and latency is not None:
+                                current.latency = Latency(current.rate, microframes(seconds), schedule)
                     elif not active:
                         current.finish(seconds)
+                        if current.latency:
+                            latency.append(current.latency.summary())
                         completed += 1
                         current = None
                 control = None
@@ -604,7 +614,7 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
         assert interface[CAPTURE if ep == CAPTURE else PLAYBACK] in active, (
             f"EP {ep:02x} at tick {tick}: its interface is not active")
         try:
-            current.record(tick, start - sof, ep, data[1:-2])
+            current.record(tick, start - sof, ep, data[1:-2], start)
         except AssertionError as exc:
             raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
 

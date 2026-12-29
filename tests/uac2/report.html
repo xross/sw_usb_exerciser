@@ -44,7 +44,7 @@ svg{display:block;width:100%;background:#f4f8fb;border-radius:6px;cursor:crossha
 const s=@DATA@;
 const $=id=>document.getElementById(id), esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const jump=(tick,label)=>`<button data-tick="${tick}">${esc(label)} ↗</button>`;
-const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8'};
+const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8',Delay:'#a15b05'};
 $('title').textContent=`${s.schedule} · ${s.mode} · ${s.rates.slice(0,9).map(r=>r/1000).join(' → ')}${s.rates.length>9?' → …':''} kHz`;
 $('subtitle').textContent=`${s.rates.length>1?s.rates.length+' streams · ':''}${s.seconds} s per stream · ${s.firmware}`;
 $('build').textContent=JSON.stringify({captured:s.captured,firmware:s.firmware,host:s.revision,images:s.images,toolchain:s.toolchain,adapters:s.adapters},null,2);
@@ -81,6 +81,19 @@ function sweepTable(cases,ep){
  <table><tr><th>Missed ${out?'OUT':'polls'}</th><th>First IN</th><th>Forward</th><th>Backward</th><th>Invalid</th><th>Late</th>${out?'<th>Silent frames</th><th>Silence</th>':''}<th>Frame steps</th></tr>
  ${cases.map(c=>`<tr class="${failed.includes(c)?'bad':''}"><td>${c.missed}</td><td>${jump(c.tick,c.tick)}</td><td>${c.lost}</td><td>${c.backward}</td><td>${c.corrupt}</td><td>${c.late}</td>${out?`<td>${c.silent}</td><td>${c.mute?`${jump(c.mute[0],c.mute[0])} – ${jump(c.mute[1],c.mute[1])}`:''}</td>`:''}${steps(c)}</tr>`).join('')}</table></details>`;
 }
+function latency(m,start){
+ if(!m)return '';
+ const series=m.series.map(([t,lo,hi],i)=>[i,start+t,{Delay:[lo*125,hi*125]}]);
+ const limit=s.latencyLimit;
+ const failed=g=>limit!=null&&(Math.abs(g.drift)>limit||Math.abs(g.after-g.before)>limit);
+ return `<h3>USB OUT to USB IN · ${m.frames.toLocaleString()} matched frames</h3>
+ <p>Token time (µs): min ${m.min_us.toFixed(2)} · median ${m.median_us.toFixed(2)} · max ${m.max_us.toFixed(2)} · peak-to-peak ${m.peak_to_peak_us.toFixed(2)}</p>
+ <div class="charts">${chart(series,'Delay','µs')}</div>
+ <small>SOF to SOF · mean ${m.mean_frames.toFixed(2)} audio frames · excludes token position within a microframe. Select a bar to inspect the capture.</small>
+ ${m.recovery?`<details><summary>Delay after ${m.recovery.length} gaps · baseline ${m.baseline.toFixed(2)} frames · ${limit==null?'measurement only':`tolerance ${limit} frames · ${m.recovery.filter(failed).length} outside limit`}</summary>
+ <table><tr><th>Missed</th><th>Gap start</th><th>Before (frames)</th><th>After</th><th>Change</th><th>From baseline</th></tr>
+ ${m.recovery.map(g=>`<tr class="${failed(g)?'bad':''}"><td>${g.missed}</td><td>${jump(start+g.at,start+g.at)}</td><td>${g.before.toFixed(2)}</td><td>${g.after.toFixed(2)}</td><td>${(g.after-g.before).toFixed(2)}</td><td>${g.drift.toFixed(2)}</td></tr>`).join('')}</table></details>`:''}`;
+}
 $('streams').innerHTML=s.streams.map((stream,i)=>{
  const {rate,endpoints,start,end,series,gaps}=stream;
  const stats=(results[i]||'').split('\n').filter(line=>/Loopback|Recovery|mismatch|invalid IN/.test(line));
@@ -90,7 +103,8 @@ $('streams').innerHTML=s.streams.map((stream,i)=>{
  ${stream.sweep?sweepTable(stream.sweep,stream.sweepEndpoint||'IN'):gaps.slice(0,10).map(([t,x])=>jump(t,x)).join(' ')}
  <div>${stats.map(esc).join('<br>')}</div>
  <div class="charts">${['IN','OUT','FB'].map(k=>chart(series,k,k==='FB'?'Hz':'B')).join('')}${['IN','OUT','FB'].map(k=>chart(series,k+' offset','µs')).join('')}</div>
- <small>Range per time bin · select a bar to open its microframe</small></section>`}).join('');
+ <small>Range per time bin · select a bar to open its microframe</small>
+ ${latency(s.latency?.[i],start)}</section>`}).join('');
 let page=0,rows=[],filtered=[],cursor=0,target=0,busy=false;
 function diagram(tick){
  target=tick;

@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 from common.session import run_pair
+from .latency import check_recovery
 from .report import BUILDS, configuration, publish
 from .trace import FORMATS, Schedule, check_trace, microframes
 
@@ -18,7 +19,7 @@ history = []
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
         recovery=0, prime=0, keep_trace=True, repeat=1, end=0, split=None, formats=None, build=None,
-        mixer=False):
+        mixer=False, latency_limit=None):
     """The caller reserves both adapters and supplies the two images.
 
     The host runs the list of rates ``repeat`` times in one enumeration.
@@ -60,7 +61,11 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     error = None
     try:
         run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
-                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer))
+                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"]))
+        if latency_limit is not None:
+            config["latencyLimit"] = latency_limit
+            assert len(config["latency"]) == 1
+            check_recovery(config["latency"][0], latency_limit)
     except BaseException as exc:
         error = str(exc) or type(exc).__name__
         raise

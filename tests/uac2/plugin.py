@@ -1,4 +1,5 @@
 """Test plan parameters and the test bench fixture."""
+import math
 import os
 from pathlib import Path
 
@@ -16,6 +17,8 @@ RATES = yaml.safe_load(SETTINGS.read_text())["documentation"]["testplan_paramete
 def pytest_addoption(parser):
     parser.addoption("--rate", action="append", type=int, choices=RATES, metavar="HZ",
                      help="Run only this sample rate, not those in the test plan. Repeat for more.")
+    parser.addoption("--latency-tolerance-frames", type=float, metavar="FRAMES",
+                     help="Also check round-trip delay after each IN and OUT gap against this tolerance.")
 
 
 def pytest_generate_tests(metafunc):
@@ -32,6 +35,18 @@ def pytest_collection_modifyitems(config, items):
 
     # A test specification named by pytest.param() is known only after parametrisation.
     deselect_outside_testplan(config, items, ignore={"rate"} if config.getoption("rate") else ())
+    tolerance = config.getoption("latency_tolerance_frames")
+    if tolerance is None:
+        optional = [item for item in items if "latency_limit" in item.fixturenames]
+        config.hook.pytest_deselected(items=optional)
+        items[:] = [item for item in items if item not in optional]
+    elif not math.isfinite(tolerance) or tolerance < 0:
+        raise pytest.UsageError("Select a finite, non-negative latency tolerance")
+
+
+@pytest.fixture
+def latency_limit(pytestconfig):
+    return pytestconfig.getoption("latency_tolerance_frames")
 
 
 def session(tmp_path, mode, build, bench):

@@ -75,6 +75,29 @@ images. The runner prints the location of the HTML results in
 results and the Git revisions of the sources and dependencies. The links
 to session reports work offline if you keep the report directory together.
 
+Round-trip latency
+------------------
+
+Each digital loopback report gives the time from the OUT token to the IN
+token for the same audio frame. The checker uses the absolute frame number
+after it checks the samples on all channels. It never matches silence or
+a missing frame. The report gives the minimum, median, maximum and
+peak-to-peak time from the Beagle timestamps. A second measurement counts
+microframes between tokens. This removes the effect of token position
+within a microframe. Compare the graphs across stream starts, rate and
+format changes, different schedules and service gaps.
+
+The standard gap sweeps measure recovery. For a separate pass or fail
+result, select a tolerance in audio frames. For example, to test a limit
+of one frame at 48 kHz::
+
+    python scripts/regression.py --bench lab --suite uac2 -- \
+        -k test_latency_after_recovery --rate 48000 --latency-tolerance-frames 1
+
+This example limit is not a product requirement. The test checks both
+the change at each gap and the total change since the first measurement.
+The current device can pass all data checks and fail this test.
+
 Adding a device class
 ---------------------
 
