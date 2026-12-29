@@ -1,15 +1,16 @@
 # Copy this file to benches/<name>.yml. Paths refer to the test computer.
-# Omit ssh to run on the local computer. Install tests/requirements.txt
-# in the virtual environment first.
+# See doc/rst/regression.rst for setup. Omit ssh for a local bench.
+# Install tests/requirements.txt in this virtual environment first.
 ssh: test-computer
 python: ~/usb-venv/bin/python
 xtc: /Applications/XMOS_XTC_15.3.1/SetEnv.sh
 path: /opt/homebrew/bin
-xq: ~/.local/bin/xq
-jobs: 3
-host: host-board
-device: device-board
+jobs: 3  # Parallel build jobs.
+# Replace these with the XTAG serial numbers from xrun -l.
+host_adapter: "HOST_ID"
+device_adapter: "DEVICE_ID"
 beagle: "0000-000000"
 beagle_api: ~/beagle/python
 report_dir: ~/usb-reports
-report_url: http://127.0.0.1:8773
+# Optional. Omit this key to print the file path instead of a URL.
+# report_url: http://127.0.0.1:8773

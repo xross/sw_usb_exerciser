@@ -33,8 +33,8 @@ Equipment
      - Starts the applications with ``Pyxrun``. It does not carry USB audio.
 
 The ``USB DEVICE`` connector of the host connects to the ``USB DEVICE``
-connector of the device through the analyser. The regression does not use
-the analogue connectors. The audio path is::
+connector of the device through the analyser. The digital loopback tests
+use this audio path::
 
     USB OUT -> lib_xua -> I2S TX -> PCM5122 digital loopback -> I2S RX -> lib_xua -> USB IN
 
@@ -44,9 +44,9 @@ through the device FIFOs and the physical I2S pins. Software loopback
 inside the device firmware is not used, because it bypasses AudioHub and I2S.
 
 The first two analogue outputs of each board connect to the first two
-analogue inputs of the other board. These connections are for a check of
-the audio while only playback or only capture is active (:need:`S_SOLO`).
-Digital loopback cannot return audio in that condition. For this check the
+analogue inputs of the other board. The mixer test (:need:`S_MIXER`) and
+the single-direction tests (:need:`S_SOLO`) use these connections.
+Digital loopback requires both directions. For the analogue tests the
 host runs ``app_xuh_uac2_analogue``, which has I2S and the codecs of the
 host board on tile 1 at 48 kHz, and the device runs the same configuration
 without ``I2S_LOOPBACK``::
@@ -58,16 +58,17 @@ without ``I2S_LOOPBACK``::
 Device under test
 *****************
 
-The regression uses one configuration of the device:
+The regression builds four images of the same target. The reference
+image uses this configuration:
 
 * USB Audio Class 2.0 at high speed, asynchronous, with explicit feedback.
 * Eight playback channels and eight capture channels.
 * Type I PCM with 24-bit samples in four-byte subslots.
 * Sample rates of 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
 
-The stream format tests (:need:`S_FORMAT`, :need:`S_FORMAT_CHANGE`) use a
-second build of this configuration. It has three alternate settings of
-each streaming interface, for playback and for capture:
+The analogue image disables digital loopback. The stream format tests
+(:need:`S_FORMAT`, :need:`S_FORMAT_CHANGE`) use a digital loopback image
+with three alternate settings for each streaming interface:
 
 .. list-table::
    :header-rows: 1
@@ -86,10 +87,9 @@ each streaming interface, for playback and for capture:
      - 24 bits
      - Three bytes
 
-The mixer test (:need:`S_MIXER`) uses a third build: the reference
-configuration with eight mixes (``MAX_MIX_COUNT=8``), without
-``I2S_LOOPBACK``. The host sets its mixer with the class requests of
-``lib_xua``: mixer unit 60 and output channel map 51.
+The mixer test (:need:`S_MIXER`) uses the analogue configuration with
+eight mixes (``MAX_MIX_COUNT=8``). The host sets the device mixer with
+the class requests of ``lib_xua``: mixer unit 60 and output channel map 51.
 
 The run information in :doc:`test_results` identifies the firmware of each
 run.
@@ -125,9 +125,10 @@ interfaces to alternate setting 0.
 
 Each session can change these controls without a rebuild:
 
-* **Sample rates.** One enumeration can contain up to 32 streams. A repeated
-  rate tests a restart. A new rate changes the clock while the two
-  interfaces are idle.
+* **Sample rates.** One sequence can contain up to 32 rates. The host
+  can repeat the sequence for up to 1024 streams in one enumeration.
+  A repeated rate tests a restart. A new rate changes the clock while
+  the two interfaces are idle.
 * **Stream format.** Each stream can select an alternate setting for
   playback and one for capture. The host reads the subslot size and the
   sample size of each alternate setting from the descriptors.
@@ -172,35 +173,35 @@ Running the regression
 ``tests/pytest.ini`` selects the regression. Each test case has a
 ``testplan`` marker with the ID of its test specification. A specification
 can set the ``rate`` field to select the sample rates of its test cases.
-Without this field, a test case runs at all six rates.
+Without this field, a test with a rate parameter runs at all six rates.
 
-To build all images, reserve both boards and run the tests, configure a
-bench as ``README.rst`` describes. From the repository root, run::
+See :doc:`regression` for bench setup, test selection and troubleshooting.
+From the repository root on the controller, run::
 
-    python scripts/regression.py --bench lab --suite uac2 --lib-xua develop
+    git -C ../lib_xua fetch origin develop
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop
 
 The runner prints the link to the HTML results. To use existing images
 instead, reserve both boards and run pytest directly::
 
     export XUH_HOST_ADAPTER=... XUH_DEVICE_ADAPTER=... BEAGLE_SERIAL=...
     export XUH_DEVICE_XE=/path/to/app_usb_aud_xk_316_mc_2AMi8o8xxxxxx.xe
+    export XUH_ANALOGUE_DEVICE_XE=/path/to/analogue.xe
+    export XUH_FORMAT_DEVICE_XE=/path/to/formats.xe
+    export XUH_MIXER_DEVICE_XE=/path/to/mixer.xe
     export XUH_DEVICE_REV="identity of the device build"
-    cd tests
-    python -m pytest --junitxml=pytest_result.xml
+    (cd tests && python -m pytest --junitxml=pytest_result.xml)
 
-If one of the four variables is not set, the test cases that use the test
-bench are skipped. The analogue check, the stream format tests and the
-mixer test each use a different device image, in
-``XUH_ANALOGUE_DEVICE_XE``, ``XUH_FORMAT_DEVICE_XE`` and
-``XUH_MIXER_DEVICE_XE``. Their test cases are skipped if that variable is
-not set. The tests of the trace checker do not use hardware.
-``--rate 48000`` runs only one rate. Build this document after the tests::
+If an adapter ID or the Beagle serial number is missing, pytest skips
+all hardware sessions. If an image variable is missing, pytest skips the
+sessions that use that image. The tests of the trace checker do not use
+hardware. Build this document from the repository root after the tests::
 
     xmosdoc html
 
 The build reads ``tests/pytest_result.xml`` and
-``tests/pytest_result.inc``. Jenkins has no test bench, thus a Jenkins build
-of this document shows the hardware test cases as skipped.
+``tests/pytest_result.inc``. To use results from the runner, copy these
+two files from the run report directory into ``tests/`` before the build.
 
 ***************
 Session reports

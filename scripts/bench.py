@@ -73,17 +73,15 @@ def environment(job, suite):
     return env
 
 
-def run_tests(job, suite, xq):
+def run_tests(job, suite):
     bench = job["bench"]
     env = environment(job, suite)
-    # Reserve in a fixed order. The first xq expands every {adapter} in
-    # its arguments, so take the second ID from the inner environment.
-    command = [xq, "run", bench["device"], "--", "env", "XUH_DEVICE_ADAPTER={adapter}",
-               xq, "run", bench["host"], "--flash-safe", "--",
-               "bash", "-ec", 'export XUH_HOST_ADAPTER="$XQ_ADAPTER_ID"; exec "$@"', "pytest",
-               sys.executable, "-m", "pytest", job["suite"], "-v", "--tb=short", *job["pytest"],
+    command = [sys.executable, "-m", "pytest", job["suite"], "-v", "--tb=short", *job["pytest"],
                "--junitxml=pytest_result.xml", f"--basetemp={WORK / 'tmp'}"]
-    print(f"Reserve {bench['device']} and {bench['host']}", flush=True)
+    if "host_adapter" in bench:
+        env.update(XUH_HOST_ADAPTER=bench["host_adapter"], XUH_DEVICE_ADAPTER=bench["device_adapter"])
+    if not env.get("XUH_HOST_ADAPTER") or not env.get("XUH_DEVICE_ADAPTER"):
+        sys.exit("Specify both XTAG adapter IDs")
     result = subprocess.run(command, cwd=TESTS, env=env)
     xml = TESTS / "pytest_result.xml"
     if not xml.is_file():
@@ -130,23 +128,21 @@ def publish(job, cases, sessions):
 
 
 def main():
-    if sys.argv[1:] == ["build"]:
-        job = json.loads((WORK / "job.json").read_text())
-    else:
+    args = sys.argv[1:]
+    if args == ["build"]:
         job = json.load(sys.stdin)
         (WORK / "job.json").write_text(json.dumps(job, indent=2))
+    elif args == ["test"]:
+        job = json.loads((WORK / "job.json").read_text())
+    else:
+        sys.exit("Select build or test")
     suite = yaml.safe_load((TESTS / job["suite"] / "suite.yml").read_text())
-    if sys.argv[1:] == ["build"]:
+    if args == ["build"]:
         build_images(job, suite)
+        if job["build_only"]:
+            print((WORK / "revisions.json").read_text())
         return 0
-    bench = job["bench"]
-    xq = os.path.expanduser(bench["xq"])
-    subprocess.run([xq, "exec", "--slots", str(bench["jobs"]), "--", sys.executable, __file__, "build"],
-                   check=True)
-    if job["build_only"]:
-        print((WORK / "revisions.json").read_text())
-        return 0
-    return run_tests(job, suite, xq)
+    return run_tests(job, suite)
 
 
 if __name__ == "__main__":

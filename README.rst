@@ -6,6 +6,46 @@ sw_usb_exerciser: USB exerciser
 transaction timing, records traffic and compares it with the expected
 traffic. The first test suite is USB Audio Class 2 (UAC2).
 
+Run the regression
+******************
+
+**First run?** Follow the `runner guide <doc/rst/regression.rst>`_ to
+set up a test bench. Replace ``lab`` with the name of your bench.
+
+On a configured controller, start in the root of ``sw_usb_exerciser``.
+Fetch the latest ``lib_xua`` development branch and run the standard suite::
+
+    . .venv/bin/activate
+    git -C ../lib_xua fetch origin develop
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop
+
+The runner uses committed sources. ``origin/develop`` selects the branch
+you fetched. ``develop`` selects your local branch, which can be older.
+Omit ``--lib-xua`` to test the current commit in ``../lib_xua``.
+
+For a short check, run one digital loopback session at 48 kHz::
+
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop -- \
+        -k test_loopback --rate 48000
+
+The runner builds both host applications and all four device images,
+then runs pytest on the two boards. No manual build or adapter variables
+are necessary. Open the **Run report** path or URL printed at the end.
+Select a hardware test to inspect its capture.
+
+The standard suite has **238 cases**: 210 hardware sessions and 28 checker
+tests. Allow more than an hour, plus build time. The optional
+latency limit adds 12 sessions for a total of 250 cases.
+
+* `Runner guide <doc/rst/regression.rst>`__: bench setup, command options,
+  test selection, reports and troubleshooting.
+* `Test plan <doc/rst/testplan.rst>`_: stimuli and pass criteria.
+* `Advanced: manual builds and sessions`_: use existing images or program
+  a custom stream.
+
+UAC2 hardware
+=============
+
 ``app_xuh_uac2`` tests eight-channel USB Audio Class 2 playback, capture
 and explicit feedback at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
 It runs on an XK-AUDIO-316-MC as the USB host. The device is a second
@@ -18,14 +58,14 @@ ready packets. The exerciser can also specify token order and timing,
 apply repeatable jitter and omit consecutive transactions. Each run
 produces an offline HTML report. A Beagle capture adds a packet viewer.
 
-Hardware
-========
-
-Connect the ``USB DEVICE`` connectors of the two boards. The host board
+Connect the ``USB DEVICE`` connectors of the two boards through a Beagle
+USB 480. Connect its analysis port to the test PC. The host board
 cannot supply VBUS. Supply 5 V on VBUS from an external source, for example
 with a splitter cable. Connect the ``DEBUG`` connector of each board to the
 test PC. For the digital test, set the DAC I2S/TDM jumpers of the device
-board to I2S (2–3). No analogue cables are required. The data path is::
+board to I2S (2–3). For the full suite, connect line outputs 0 and 1 of
+each board to line inputs 0 and 1 of the other board. Only the single-direction
+and mixer tests use these cables. The digital loopback path is::
 
     USB OUT -> lib_xua -> I2S TX -> PCM5122 digital loopback -> I2S RX -> lib_xua -> USB IN
 
@@ -34,49 +74,8 @@ enable digital return on all four DACs. Keep ``USB_LOOPBACK=0``. Software
 loopback copies samples inside the device firmware and bypasses the I2S
 pins. The host cannot distinguish the two paths from the data alone.
 
-Run a suite on a test bench
-===========================
-
-The controller needs Python 3.12, PyYAML and Git. The test computer needs
-Bash, Git, CMake, XMOS XTC Tools 15.3.1, the ``xq`` build and board queue,
-the Beagle Python API and a virtual environment with ``tests/requirements.txt``.
-For a remote bench, configure SSH access from the controller. The test
-computer must have access to the dependencies on GitHub.
-
-On the controller, put the ``sw_usb_audio`` and ``lib_xua`` Git repositories
-next to this repository. Copy ``benches/example.yml`` to a local file such
-as ``benches/lab.yml``. Set the paths on the test computer, the two board
-names in ``xq`` and the Beagle serial number. Omit ``ssh`` for a local bench.
-Git ignores local bench files.
-
-From the root of this repository, run::
-
-    python scripts/regression.py --bench lab --suite uac2 --lib-xua develop
-
-The runner uses committed ``HEAD`` of this repository. It resolves device
-revisions in the local repositories. By default, it uses the ``sw_usb_audio``
-commit in ``tests/uac2/suite.yml`` and ``HEAD`` of ``lib_xua``. Use
-``--sw-usb-audio REF`` and ``--lib-xua REF`` to select other revisions.
-The runner creates a new job directory on the test computer, builds both
-host applications and four device images, then reserves the device board
-and the host board in that order.
-
-To check revisions, build only, or run a selection of tests::
-
-    python scripts/regression.py --bench lab --suite uac2 --dry-run
-    python scripts/regression.py --bench lab --suite uac2 --build-only
-    python scripts/regression.py --bench lab --suite uac2 -- -k test_in_gap_sweep --rate 96000
-
-The arguments after ``--`` go to pytest. Run hardware tests in series.
-The runner returns an error if the tests fail, if any test is skipped or
-if no hardware session runs. The job directory contains build logs and
-images. The runner prints the location of the HTML results in
-``<report_dir>/test-report/<job>/``. That directory also contains JUnit
-results and the Git revisions of the sources and dependencies. The links
-to session reports work offline if you keep the report directory together.
-
 Round-trip latency
-------------------
+==================
 
 Each digital loopback report gives the time from the OUT token to the IN
 token for the same audio frame. The checker uses the absolute frame number
@@ -91,7 +90,7 @@ The standard gap sweeps measure recovery. For a separate pass or fail
 result, select a tolerance in audio frames. For example, to test a limit
 of one frame at 48 kHz::
 
-    python scripts/regression.py --bench lab --suite uac2 -- \
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop -- \
         -k test_latency_after_recovery --rate 48000 --latency-tolerance-frames 1
 
 This example limit is not a product requirement. The test checks both
@@ -99,7 +98,7 @@ the change at each gap and the total change since the first measurement.
 The current device can pass all data checks and fail this test.
 
 Adding a device class
----------------------
+=====================
 
 Keep the host protocol and endpoint API in ``lib_xuh``. The periodic
 service, gap and jitter functions in ``shared/exerciser`` do not depend on
@@ -114,6 +113,14 @@ and fixtures, and the tests, payload checks and report template in the
 same package. The runner discovers the suite from the manifest. The
 UAC2 package shows how to provide the host arguments and completion
 message, check the trace and publish the results.
+
+Advanced: manual builds and sessions
+************************************
+
+Use these instructions to run pytest directly on the test PC. The
+regression script sets the image paths, adapters and capture options for
+you. For manual tests, make sure both boards are available.
+``tests/test_uac2.py`` runs one custom session.
 
 Build and run
 =============
@@ -489,6 +496,7 @@ all slots and sets both interfaces to alternate setting 0.
 Optional Beagle USB 480 capture
 ===============================
 
+Capture is optional for a manual session. The regression requires it.
 Connect the host board to the Beagle target host port and the
 device board to its target device port. Connect the analysis port
 to the test PC. Extract the `Beagle Software API
@@ -561,7 +569,7 @@ of each report. Start it on the capture machine::
 
 For a remote host, forward the port from the viewing machine::
 
-    ssh -N -L 127.0.0.1:8773:127.0.0.1:8773 macmini
+    ssh -N -L 127.0.0.1:8773:127.0.0.1:8773 test-computer
 
 Open ``http://127.0.0.1:8773/``. The catalogue is separate from the
 test runner. It has no build, board control or upload functions.
@@ -576,24 +584,24 @@ one test for each implemented specification, and
 A ``testplan`` marker gives each test the ID of its specification. A
 specification can set ``:rate:`` to select the sample rates of its test.
 
-With the images built, the boards reserved and the variables from
-`Optional Beagle USB 480 capture`_ exported, run the regression and build
-the report::
+The runner creates a run report without ``xmosdoc``. For the separate
+report by requirement, copy the run's ``pytest_result.xml`` and
+``pytest_result.inc`` to ``tests/`` in the matching checkout. Alternatively,
+with the images built, the boards reserved and the variables from
+`Optional Beagle USB 480 capture`_ exported, generate these files manually::
 
     export XUH_DEVICE_REV="sw_usb_audio f5bd9db / lib_xua b46309c4 / I2S_LOOPBACK=1"
     export XUH_REPORT_URL=http://127.0.0.1:8773
     (cd tests && python -m pytest --junitxml=pytest_result.xml)
+
+From the repository root, build the report with the test plan extension::
+
     python -m pip install git+ssh://git@github.com/xmos/xmosdoc@feature/sphinx-needs
     xmosdoc html
 
-The regression has 210 hardware sessions, including a 60-second loopback
-at each of the six sample rates. Allow more than an hour for the regression
-and space for the raw trace as well as the compressed session reports. Use
-``--rate 48000`` to run one sample rate, or ``-k`` to select tests.
 The regression requires all of ``XUH_HOST_ADAPTER``, ``XUH_DEVICE_ADAPTER``,
 ``XUH_DEVICE_XE`` and ``BEAGLE_SERIAL``. If one is not set, pytest skips
-the hardware sessions and the report shows them as skipped. This is the
-result of a Jenkins build, which has no test bench. The analogue check
+the affected sessions and the report shows them as skipped. The analogue check
 requires ``XUH_ANALOGUE_DEVICE_XE`` in place of ``XUH_DEVICE_XE``, and
 the stream format tests require ``XUH_FORMAT_DEVICE_XE`` and the mixer
 test requires ``XUH_MIXER_DEVICE_XE``. Pytest skips only the sessions of a

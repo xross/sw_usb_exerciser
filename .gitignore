@@ -11,4 +11,6 @@ doc/_build/
 _xmosdoc_output/
 tests/pytest_result.*
 benches/*.yml
+benches/*.local.md
+scripts/*.local.py
 !benches/example.yml

@@ -1,14 +1,12 @@
 """Run a USB regression on a local or SSH-connected bench."""
 import argparse
 import json
-import os
 from pathlib import Path
 import re
 import shlex
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from uuid import uuid4
 
 import yaml
 
@@ -20,13 +18,16 @@ def git(repo, *args):
     return subprocess.check_output(["git", "-C", repo, *args], text=True).strip()
 
 
-def load_bench(name):
+def load_bench(name, adapters):
     path = Path(name) if name.endswith(".yml") else ROOT / "benches" / f"{name}.yml"
     bench = yaml.safe_load(path.read_text())
-    for key in ("python", "xtc", "xq", "host", "device", "beagle", "beagle_api", "report_dir"):
+    if not isinstance(bench, dict):
+        raise ValueError(f"{path}: expected a bench configuration")
+    host, device = adapters
+    for key in ("python", "xtc", "beagle", "beagle_api", "report_dir", host, device):
         if not isinstance(bench.get(key), str) or not bench[key].strip():
             raise ValueError(f"{path}: specify {key} as a string")
-    if bench["host"] == bench["device"]:
+    if bench[host] == bench[device]:
         raise ValueError("Select two different boards")
     if not re.fullmatch(r"\d{4}-?\d{6}", bench["beagle"]):
         raise ValueError("Invalid Beagle serial number")
@@ -54,12 +55,31 @@ def stage(bench, work, sources):
                 subprocess.run(command(bench, "tar", "-xzf", "-", "-C", work), stdin=data, check=True)
 
 
-def main():
+def run_phase(job, work, phase, prefix=()):
+    """Run one worker command on the test PC, optionally under a bench launcher."""
+    bench = job["bench"]
+    setup = r'''
+        set -e
+        cd "$1"
+        export PATH="${2:+$2:}$PATH"
+        source "${3/#\~/$HOME}" >/dev/null
+        xcc --version
+        python="${4/#\~/$HOME}"
+        phase="$5"
+        shift 5
+        exec "$@" "$python" -u host/sw_usb_exerciser/scripts/bench.py "$phase"
+    '''
+    run = command(bench, "bash", "-c", setup, "bench", work, bench.get("path", ""), bench["xtc"],
+                  bench["python"], phase, *prefix)
+    return subprocess.run(run, input=json.dumps(job) if phase == "build" else "", text=True).returncode
+
+
+def main(launch=run_phase, adapters=("host_adapter", "device_adapter")):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, add_help=False)
     parser.add_argument("--bench", required=True, help="Name in benches/ or path to a .yml file")
     parser.add_argument("--suite", required=True, choices=sorted(SUITES))
     parser.add_argument("--dry-run", action="store_true", help="Resolve inputs without contacting the bench")
-    parser.add_argument("--build-only", action="store_true", help="Build the images without reserving boards")
+    parser.add_argument("--build-only", action="store_true", help="Build the images without using the boards")
     args = sys.argv[1:]
     split = args.index("--") if "--" in args else len(args)
     args, pytest_args = args[:split], args[split + 1:]
@@ -76,7 +96,7 @@ def main():
         parser.add_argument("--" + repo.replace("_", "-"), default=default, metavar="REF",
                             help=f"{repo} revision (default: {default})")
     options = parser.parse_args(args)
-    bench = load_bench(options.bench)
+    bench = load_bench(options.bench, adapters)
     sources = {"host/sw_usb_exerciser": head}
     for repo in suite["sources"]:
         ref = getattr(options, repo)
@@ -91,22 +111,12 @@ def main():
                                    text=True).strip()
     print(f"Job on {bench.get('ssh', 'localhost')}: {work}", flush=True)
     stage(bench, work, sources)
-    session = os.getenv("XQ_SESSION") or os.getenv("OPENCODE_SESSION_ID") or str(uuid4())
     job = dict(bench=bench, suite=options.suite, sources=sources, pytest=pytest_args,
                build_only=options.build_only)
-    # Source the tool environment in the same shell as the worker. Paths in
-    # the bench file expand on the machine that owns the adapters.
-    setup = r'''
-        set -e
-        cd "$1"
-        export PATH="${2:+$2:}$PATH" XQ_SESSION="$3"
-        source "${4/#\~/$HOME}" >/dev/null
-        xcc --version
-        exec "${5/#\~/$HOME}" -u host/sw_usb_exerciser/scripts/bench.py
-    '''
-    run = command(bench, "bash", "-c", setup, "bench", work, bench.get("path", ""), session,
-                  bench["xtc"], bench["python"])
-    return subprocess.run(run, input=json.dumps(job), text=True).returncode
+    status = launch(job, work, "build")
+    if status or options.build_only:
+        return status
+    return launch(job, work, "test")
 
 
 if __name__ == "__main__":
