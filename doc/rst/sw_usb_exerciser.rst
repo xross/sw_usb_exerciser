@@ -8,12 +8,14 @@ Audio Reference Design on an XK-AUDIO-316-MC. The USB host is an XCORE
 application that uses ``lib_xuh``. It controls the position of each
 isochronous transaction and can omit transactions on purpose.
 
-The document has four parts:
+Use these guides to run the tests and interpret the results:
 
 * :doc:`regression` explains how to configure a bench, run the suite
   and find the results.
 * :doc:`testbench` describes the equipment, the test signal and the two
   independent checks of each session.
+* :doc:`manual` explains how to reuse images, program a custom stream,
+  inject faults and check a saved capture.
 * :doc:`testplan` gives the requirements for the device and the test
   specifications. Each test specification gives the stimulus, the procedure
   and the pass criteria. It also lists the tests that are planned.
@@ -32,5 +34,6 @@ Not run. An optional test also shows Not run unless the run includes it.
 
    regression
    testbench
+   manual
    testplan
    test_results

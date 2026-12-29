@@ -1,4 +1,4 @@
-"""One session with settings from the environment. See README.rst."""
+"""One session with settings from the environment. See doc/rst/manual.rst."""
 import os
 
 from uac2 import session as uac2_session

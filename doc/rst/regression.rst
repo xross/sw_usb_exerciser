@@ -185,6 +185,10 @@ This reads the working tree. Use the same commit as the runner::
     (cd tests && python -m pytest uac2 --collect-only -q)
     (cd tests && python -m pytest uac2 --collect-only -q -k test_in_gap_sweep --rate 96000)
 
+``tests/pytest.ini`` selects the suite. Each ``testplan`` marker gives the
+ID of a specification in :doc:`testplan`. Unless the specification sets
+the ``rate`` field, a test with a rate parameter runs at all six rates.
+
 Use ``-k`` to match test names and parameter IDs. Quote expressions with
 spaces. ``--rate HZ`` overrides the plan for tests with a rate parameter.
 Repeat it to select several rates: 44100, 48000, 88200, 96000, 176400 or
@@ -233,6 +237,8 @@ Append one of these examples after ``--`` in the runner command:
 The standard suite measures round-trip delay without a pass limit.
 ``--latency-tolerance-frames N`` adds a separate check at all six rates
 for each direction. Use a finite, non-negative number of audio frames.
+The check compares each gap with the preceding window and with the first
+measurement. Audio can pass the data checks and fail this check.
 One frame is an example, not a product requirement. To include these
 checks with the full suite, omit ``-k``::
 
@@ -250,10 +256,10 @@ Time and disk space
 
 The standard suite has 216 hardware sessions and 29 checker tests
 (245 cases). The optional checks add 12 hardware sessions (257 cases).
-Allow more than an hour plus build time. For comparison, an
-earlier 205-session run took 61 minutes and archived about 3.6 GB.
-One 48 kHz loopback session took 17 seconds. The current suite adds five
-60-second streams and the time to process their captures.
+Allow about 75 minutes plus build time. On the reference bench, the
+210-session run took 71 minutes, including six 60-second streams. The
+six capture overflow sessions took another two minutes with the same
+images. The 216 session reports used 6.4 GB in total.
 
 Allow space for the builds, all archived sessions and one raw capture
 at the same time. At 192 kHz the raw capture uses approximately 52 MB/s,
@@ -293,9 +299,29 @@ In another terminal on the controller, forward the port::
 
     ssh -N -L 127.0.0.1:8773:127.0.0.1:8773 test-computer
 
-Open the printed run URL. ``http://127.0.0.1:8773/`` lists individual
-sessions. The catalogue's optional test plan report is separate from the
-per-job results.
+Open ``http://127.0.0.1:8773/``. The read-only catalogue binds to the
+loopback interface. It lists completed sessions, filters by result or
+text and serves a ZIP of each report.
+
+Build the report by requirement
+===============================
+
+The runner creates the run report without ``xmosdoc``. To include the
+results in :doc:`test_results`, copy ``pytest_result.xml`` and
+``pytest_result.inc`` from the run report directory into ``tests/`` in
+the matching checkout. A direct pytest run as described in :doc:`manual`
+can also produce these files.
+
+From the repository root, in the active virtual environment, run::
+
+    python -m pip install git+ssh://git@github.com/xmos/xmosdoc@feature/sphinx-needs
+    xmosdoc html
+
+Open ``doc/_build/html/index.html``. The report links each result to its
+test specification and requirement. Session reports contain the full
+capture and are stored separately. To publish the guide and results in
+the catalogue, copy the contents of ``doc/_build/html/`` into
+``<report_dir>/test-report/``. Keep the job directories in that directory.
 
 ***************
 Troubleshooting

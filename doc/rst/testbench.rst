@@ -38,10 +38,12 @@ use this audio path::
 
     USB OUT -> lib_xua -> I2S TX -> PCM5122 digital loopback -> I2S RX -> lib_xua -> USB IN
 
-The device build uses ``I2S_LOOPBACK=1`` and ``USB_LOOPBACK=0``. The four
-DACs return their I2S input on their data output, thus each sample goes
-through the device FIFOs and the physical I2S pins. Software loopback
-inside the device firmware is not used, because it bypasses AudioHub and I2S.
+The device build uses ``I2S_LOOPBACK=1`` and ``USB_LOOPBACK=0``. The
+board support code switches off the ADCs. The four DACs return their
+I2S input on their data output. Each sample goes through the device
+FIFOs and the physical I2S pins. Software loopback
+inside the device firmware bypasses AudioHub and I2S. The host cannot
+distinguish the two paths from the samples alone.
 
 The first two analogue outputs of each board connect to the first two
 analogue inputs of the other board. The mixer test (:need:`S_MIXER`) and
@@ -118,6 +120,10 @@ its most significant bytes::
 Stimulus
 **********
 
+The host uses the non-blocking packet API in ``lib_xuh``. By default,
+it schedules ready packets. It can also specify token order and timing,
+apply repeatable jitter and omit consecutive transactions.
+
 The host sends feedback-controlled playback, as an application does. It adds
 the latest feedback value for each OUT packet and carries the fraction to
 the next packet. It stops playback 10 ms before capture, then sets the two
@@ -166,51 +172,18 @@ Checks are strict unless the test specification permits a fault. A
 specification that omits IN or OUT transactions permits one type of
 discontinuity, in a limited window. All other samples must be correct.
 
-**********************
-Running the regression
-**********************
+******************
+Round-trip latency
+******************
 
-``tests/pytest.ini`` selects the regression. Each test case has a
-``testplan`` marker with the ID of its test specification. A specification
-can set the ``rate`` field to select the sample rates of its test cases.
-Without this field, a test with a rate parameter runs at all six rates.
+Each digital loopback report gives the time from the OUT token to the IN
+token for the same audio frame. The checker uses the absolute frame number
+after it checks the samples on all channels. It never matches silence or
+a missing frame. The report gives the minimum, median, maximum and
+peak-to-peak time from the Beagle timestamps. A second measurement counts
+microframes between tokens. This removes the effect of token position
+within a microframe. Compare the graphs across stream starts, rate and
+format changes, different schedules and service gaps.
 
-See :doc:`regression` for bench setup, test selection and troubleshooting.
-From the repository root on the controller, run::
-
-    git -C ../lib_xua fetch origin develop
-    python scripts/regression.py --bench lab --suite uac2 --lib-xua origin/develop
-
-The runner prints the link to the HTML results. To use existing images
-instead, reserve both boards and run pytest directly::
-
-    export XUH_HOST_ADAPTER=... XUH_DEVICE_ADAPTER=... BEAGLE_SERIAL=...
-    export XUH_DEVICE_XE=/path/to/app_usb_aud_xk_316_mc_2AMi8o8xxxxxx.xe
-    export XUH_ANALOGUE_DEVICE_XE=/path/to/analogue.xe
-    export XUH_FORMAT_DEVICE_XE=/path/to/formats.xe
-    export XUH_MIXER_DEVICE_XE=/path/to/mixer.xe
-    export XUH_DEVICE_REV="identity of the device build"
-    (cd tests && python -m pytest --junitxml=pytest_result.xml)
-
-If an adapter ID or the Beagle serial number is missing, pytest skips
-all hardware sessions. If an image variable is missing, pytest skips the
-sessions that use that image. The tests of the trace checker do not use
-hardware. Build this document from the repository root after the tests::
-
-    xmosdoc html
-
-The build reads ``tests/pytest_result.xml`` and
-``tests/pytest_result.inc``. To use results from the runner, copy these
-two files from the run report directory into ``tests/`` before the build.
-
-***************
-Session reports
-***************
-
-Each hardware test case writes a session report: an HTML page with the
-result, the transaction statistics, the timing charts and a viewer for the
-captured packets. A sweep session has a table with one row for each gap.
-The session reports contain the full capture and can be large, thus they
-are not part of this document. :doc:`test_results` gives the session of each
-test case. Set ``XUH_REPORT_URL`` to the address of the report catalogue to
-make each session a link.
+See :doc:`regression` to set an optional recovery limit and
+:doc:`manual` to inspect a saved capture.
