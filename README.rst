@@ -563,8 +563,9 @@ the report::
     python -m pip install git+ssh://git@github.com/xmos/xmosdoc@feature/sphinx-needs
     xmosdoc html
 
-The regression has 205 hardware sessions and takes approximately 60
-minutes. It needs approximately 3.6 GB for the session reports. Use
+The regression has 210 hardware sessions, including a 60-second loopback
+at each of the six sample rates. Allow more than an hour for the regression
+and space for the raw trace as well as the compressed session reports. Use
 ``--rate 48000`` to run one sample rate, or ``-k`` to select tests.
 The regression requires all of ``XUH_HOST_ADAPTER``, ``XUH_DEVICE_ADAPTER``,
 ``XUH_DEVICE_XE`` and ``BEAGLE_SERIAL``. If one is not set, pytest skips

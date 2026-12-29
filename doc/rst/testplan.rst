@@ -247,15 +247,16 @@ Streaming tests
 
    Pass criteria: the common criteria.
 
-.. test-spec:: Sustained loopback at a fractional rate
+.. test-spec:: Sustained loopback at each sample rate
    :id: S_SOAK
    :status: implemented
    :tags: streaming
    :specifies: R_STREAM, R_FEEDBACK
-   :rate: 44100
 
-   One stream of 60 s at 44.1 kHz. The packets alternate between five and
-   six frames, and the 17-bit frame counter wraps 20 times.
+   One stream of 60 s at each of the six sample rates. Each rate has a
+   separate enumeration. At 44.1 kHz, packets contain five or six frames
+   and the 17-bit frame counter wraps 20 times. At 192 kHz the nominal
+   load is 24 frames per microframe in each direction.
 
    Pass criteria: the common criteria.
 
