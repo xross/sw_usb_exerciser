@@ -1,0 +1,15 @@
+# Copy this file to benches/<name>.yml. Paths refer to the test computer.
+# Omit ssh to run on the local computer. Install tests/requirements.txt
+# in the virtual environment first.
+ssh: test-computer
+python: ~/usb-venv/bin/python
+xtc: /Applications/XMOS_XTC_15.3.1/SetEnv.sh
+path: /opt/homebrew/bin
+xq: ~/.local/bin/xq
+jobs: 3
+host: host-board
+device: device-board
+beagle: "0000-000000"
+beagle_api: ~/beagle/python
+report_dir: ~/usb-reports
+report_url: http://127.0.0.1:8773

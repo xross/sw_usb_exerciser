@@ -174,8 +174,13 @@ Running the regression
 can set the ``rate`` field to select the sample rates of its test cases.
 Without this field, a test case runs at all six rates.
 
-Build the two images as ``README.rst`` describes, reserve the two boards,
-then run::
+To build all images, reserve both boards and run the tests, configure a
+bench as ``README.rst`` describes. From the repository root, run::
+
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua develop
+
+The runner prints the link to the HTML results. To use existing images
+instead, reserve both boards and run pytest directly::
 
     export XUH_HOST_ADAPTER=... XUH_DEVICE_ADAPTER=... BEAGLE_SERIAL=...
     export XUH_DEVICE_XE=/path/to/app_usb_aud_xk_316_mc_2AMi8o8xxxxxx.xe

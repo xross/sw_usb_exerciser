@@ -18,7 +18,7 @@ documentation:
   deterministic_testcase_ids: true
   # A test-spec can set this field to choose the sample rates of its pytest
   # tests. tests/pytest.ini lists the same name in testplan_parameters, and
-  # tests/conftest.py reads the values from this enum.
+  # tests/uac2/plugin.py reads the values from this enum.
   testplan_parameters:
     rate:
       description: Sample rates in Hz

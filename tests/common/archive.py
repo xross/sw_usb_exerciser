@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 import gzip
 from html import escape
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -53,5 +54,9 @@ def archive(source, root, config, error, template, index_trace):
     html = re.sub(r"@(RESULT|DATE|HOST|DATA)@", lambda m: fields[m[1]], template.read_text())
     (out / "index.html").write_text(html)
     out.rename(root / name)
+    if index := os.getenv("XUH_SESSION_INDEX"):
+        test = os.environ["PYTEST_CURRENT_TEST"].rsplit("::", 1)[-1].removesuffix(" (call)")
+        with Path(index).open("a") as stream:
+            stream.write(json.dumps(dict(test=test, id=name, result=summary["result"])) + "\n")
     print(f"USB report: {root / name / 'index.html'}")
     return summary

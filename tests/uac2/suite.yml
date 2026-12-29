@@ -1,0 +1,30 @@
+# Revisions refer to local sibling repositories. The command line can
+# select any other commit, tag or branch available in those repositories.
+sources:
+  sw_usb_audio: f5bd9dbc1cb200a5ee9c37bf2a8d06204dbb109d
+  lib_xua: HEAD
+host_options: [-DUAC2_LOOPBACK=ON]
+device_app: sw_usb_audio/app_usb_aud_xk_316_mc
+target: 2AMi8o8xxxxxx
+images:
+  reference:
+    variable: XUH_DEVICE
+    flags: [-DI2S_LOOPBACK=1, -DUSB_LOOPBACK=0]
+  analogue:
+    variable: XUH_ANALOGUE_DEVICE
+    flags: []
+  formats:
+    variable: XUH_FORMAT_DEVICE
+    flags:
+      - -DI2S_LOOPBACK=1
+      - -DUSB_LOOPBACK=0
+      - -DOUTPUT_FORMAT_COUNT=3
+      - -DSTREAM_FORMAT_OUTPUT_3_RESOLUTION_BITS=24
+      - -DHS_STREAM_FORMAT_OUTPUT_3_SUBSLOT_BYTES=3
+      - -DINPUT_FORMAT_COUNT=3
+      - -DSTREAM_FORMAT_INPUT_2_RESOLUTION_BITS=16
+      - -DSTREAM_FORMAT_INPUT_3_RESOLUTION_BITS=24
+      - -DHS_STREAM_FORMAT_INPUT_3_SUBSLOT_BYTES=3
+  mixer:
+    variable: XUH_MIXER_DEVICE
+    flags: [-DMAX_MIX_COUNT=8]

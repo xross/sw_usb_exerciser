@@ -2,6 +2,10 @@
 sw_usb_exerciser: USB exerciser
 ###############################
 
+``sw_usb_exerciser`` runs programmable USB host applications. It controls
+transaction timing, records traffic and compares it with the expected
+traffic. The first test suite is USB Audio Class 2 (UAC2).
+
 ``app_xuh_uac2`` tests eight-channel USB Audio Class 2 playback, capture
 and explicit feedback at 44.1, 48, 88.2, 96, 176.4 and 192 kHz.
 It runs on an XK-AUDIO-316-MC as the USB host. The device is a second
@@ -30,12 +34,72 @@ enable digital return on all four DACs. Keep ``USB_LOOPBACK=0``. Software
 loopback copies samples inside the device firmware and bypasses the I2S
 pins. The host cannot distinguish the two paths from the data alone.
 
+Run a suite on a test bench
+===========================
+
+The controller needs Python 3.12, PyYAML and Git. The test computer needs
+Bash, Git, CMake, XMOS XTC Tools 15.3.1, the ``xq`` build and board queue,
+the Beagle Python API and a virtual environment with ``tests/requirements.txt``.
+For a remote bench, configure SSH access from the controller. The test
+computer must have access to the dependencies on GitHub.
+
+On the controller, put the ``sw_usb_audio`` and ``lib_xua`` Git repositories
+next to this repository. Copy ``benches/example.yml`` to a local file such
+as ``benches/lab.yml``. Set the paths on the test computer, the two board
+names in ``xq`` and the Beagle serial number. Omit ``ssh`` for a local bench.
+Git ignores local bench files.
+
+From the root of this repository, run::
+
+    python scripts/regression.py --bench lab --suite uac2 --lib-xua develop
+
+The runner uses committed ``HEAD`` of this repository. It resolves device
+revisions in the local repositories. By default, it uses the ``sw_usb_audio``
+commit in ``tests/uac2/suite.yml`` and ``HEAD`` of ``lib_xua``. Use
+``--sw-usb-audio REF`` and ``--lib-xua REF`` to select other revisions.
+The runner creates a new job directory on the test computer, builds both
+host applications and four device images, then reserves the device board
+and the host board in that order.
+
+To check revisions, build only, or run a selection of tests::
+
+    python scripts/regression.py --bench lab --suite uac2 --dry-run
+    python scripts/regression.py --bench lab --suite uac2 --build-only
+    python scripts/regression.py --bench lab --suite uac2 -- -k test_in_gap_sweep --rate 96000
+
+The arguments after ``--`` go to pytest. Run hardware tests in series.
+The runner returns an error if the tests fail, if any test is skipped or
+if no hardware session runs. The job directory contains build logs and
+images. The runner prints the location of the HTML results in
+``<report_dir>/test-report/<job>/``. That directory also contains JUnit
+results and the Git revisions of the sources and dependencies. The links
+to session reports work offline if you keep the report directory together.
+
+Adding a device class
+---------------------
+
+Keep the host protocol and endpoint API in ``lib_xuh``. The periodic
+service, gap and jitter functions in ``shared/exerciser`` do not depend on
+audio. Put device class code in ``shared/<suite>`` and board entry points
+in ``app_*``. The two UAC2 applications use the same sources.
+
+``tests/common`` supplies the Pyxrun session, Beagle capture, high-speed
+USB decoding and report archive. Add ``tests/<suite>/suite.yml`` to
+specify the device repositories, application, build target, image flags
+and environment variable prefixes. Add ``plugin.py`` for pytest options
+and fixtures, and the tests, payload checks and report template in the
+same package. The runner discovers the suite from the manifest. The
+UAC2 package shows how to provide the host arguments and completion
+message, check the trace and publish the results.
+
 Build and run
 =============
 
 Activate XTC Tools 15.3.1. Start in this repository's root directory.
-Use separate host and device sandboxes because the two builds require
-different ``lib_xud`` revisions. ``deps.cmake`` pins the host library.
+The runner uses separate host and device sandboxes to honour both dependency
+lists. For a manual build, the host and device can use ``lib_xud`` v4.0.1.
+The ``lib_xuh`` pin ``8375c51e`` differs from that release only in copyright
+notices. ``deps.cmake`` pins the host library.
 If a sibling ``lib_xuh`` already exists, check its revision before building.
 The tested device uses ``sw_usb_audio`` at ``f5bd9db``, ``lib_xua`` at
 ``12b412c3``, ``lib_board_support`` v1.5.0 and ``lib_xud`` v4.0.1.

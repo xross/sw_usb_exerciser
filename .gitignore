@@ -10,3 +10,5 @@ reports/
 doc/_build/
 _xmosdoc_output/
 tests/pytest_result.*
+benches/*.yml
+!benches/example.yml
