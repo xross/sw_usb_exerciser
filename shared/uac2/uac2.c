@@ -48,7 +48,11 @@ static XUH_Status check_format(XUH_Host *host, Audio *audio, unsigned control,
                 *clockIndex = ((unsigned)d[3] << 8) | control;
             } else if (format && d[2] == AS_GENERAL) {
                 if (d[0] < 16) return XUH_ERR_PROTOCOL;
-                pcm = d[5] == 1 && (d[6] & 1) && d[10] == CHANNELS;
+                /* The first PCM alternate setting gives the channel count
+                 * of the device. The others must have the same count. */
+                pcm = d[5] == 1 && (d[6] & 1) && d[10] >= 1 && d[10] <= MAX_CHANNELS &&
+                      (!audio->channels || d[10] == audio->channels);
+                if (pcm) audio->channels = d[10];
             } else if (format && d[2] == FORMAT_TYPE) {
                 if (d[0] < 6) return XUH_ERR_PROTOCOL;
                 /* The sample uses all of its subslot, or 24 bits of four bytes. */
@@ -146,8 +150,8 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
     if (status != XUH_OK) return status;
     status = bind_iso(host, in, capacity[IN_STREAM], &audio->in);
     if (status != XUH_OK) return status;
-    printf("UAC2: clock %u, OUT %02x IN %02x feedback %02x\n",
-           audio->clockIndex >> 8, out->address, in->address, fb->address);
+    printf("UAC2: %u channels, clock %u, OUT %02x IN %02x feedback %02x\n",
+           audio->channels, audio->clockIndex >> 8, out->address, in->address, fb->address);
     return bind_iso(host, fb, fb->maxPacketSize, &audio->feedback);
 }
 
@@ -187,7 +191,8 @@ XUH_Status audio_mixer_loop(const Audio *audio, XUH_Host *host)
      * mixes. The inputs of a mix are the playback channels, then the
      * analogue inputs. A mixer node is input * MIXES + mix. The sources of
      * an output are the same inputs, then the mixes. */
-    enum { MIXER_UNIT = 60, OUTPUT_MAP = 51, MIXER_CONTROL = 1, MIXES = 8, SILENT = 0x8000 };
+    enum { MIXER_UNIT = 60, OUTPUT_MAP = 51, MIXER_CONTROL = 1, MIXES = 8, SILENT = 0x8000, CHANNELS = 8 };
+    if (audio->channels != CHANNELS) return XUH_ERR_UNSUPPORTED;
     static const struct { uint16_t unit, value, data; } requests[] = {
         {MIXER_UNIT, MIXER_CONTROL << 8 | (0 * MIXES + 0), SILENT},    /* No playback channel 1 in mix 1 */
         {MIXER_UNIT, MIXER_CONTROL << 8 | (CHANNELS * MIXES + 0), 0},  /* Analogue input 1 in mix 1, 0 dB */
@@ -206,7 +211,7 @@ XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned int
 {
     for (unsigned direction = OUT_STREAM; direction <= IN_STREAM; ++direction) {
         const Format *format = audio_format(audio, direction);
-        if (format->capacity < (rate / MICROFRAMES + 1) * CHANNELS * format->subslot)
+        if (format->capacity < (rate / MICROFRAMES + 1) * audio->channels * format->subslot)
             return XUH_ERR_UNSUPPORTED;
     }
     XUH_Status status = audio_clock(audio, host, rate);

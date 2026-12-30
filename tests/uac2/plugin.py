@@ -85,6 +85,13 @@ def uac2_formats(tmp_path):
     return session(tmp_path, "loopback", "formats", "device build with stream formats")
 
 
+@pytest.fixture
+def uac2_stereo(tmp_path):
+    """Run one loopback session with the device build that has two channels and three stream formats."""
+    run = session(tmp_path, "loopback", "stereo", "device build with two channels")
+    return lambda rates, seconds=2, **schedule: run(rates, seconds, channels=2, **schedule)
+
+
 def pytest_sessionfinish(session):
     # The test report includes this file next to the JUnit results.
     xml = session.config.getoption("xmlpath")

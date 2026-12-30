@@ -28,3 +28,20 @@ images:
   mixer:
     variable: XUH_MIXER_DEVICE
     flags: [-DMAX_MIX_COUNT=8]
+  # Two channels in each direction, 16 kHz to 192 kHz, with the three
+  # alternate settings of the formats image.
+  stereo:
+    variable: XUH_STEREO_DEVICE
+    flags:
+      - -DI2S_LOOPBACK=1
+      - -DUSB_LOOPBACK=0
+      - -DI2S_CHANS_DAC=2
+      - -DI2S_CHANS_ADC=2
+      - -DMIN_FREQ=16000
+      - -DOUTPUT_FORMAT_COUNT=3
+      - -DSTREAM_FORMAT_OUTPUT_3_RESOLUTION_BITS=24
+      - -DHS_STREAM_FORMAT_OUTPUT_3_SUBSLOT_BYTES=3
+      - -DINPUT_FORMAT_COUNT=3
+      - -DSTREAM_FORMAT_INPUT_2_RESOLUTION_BITS=16
+      - -DSTREAM_FORMAT_INPUT_3_RESOLUTION_BITS=24
+      - -DHS_STREAM_FORMAT_INPUT_3_SUBSLOT_BYTES=3

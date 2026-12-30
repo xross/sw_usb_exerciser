@@ -1,4 +1,4 @@
-"""Check a Beagle USB 480 trace of the eight-channel reference profile offline."""
+"""Check a Beagle USB 480 trace of the reference profile offline."""
 from bisect import bisect_right
 from collections import Counter
 from struct import iter_unpack
@@ -8,7 +8,7 @@ from .latency import Latency
 
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
 PERIOD = {PLAYBACK: 1, CAPTURE: 1, FEEDBACK: 8}
-CHANNELS = 8
+CHANNELS = 8  # Of the reference build. A session can have a different number.
 TAIL = 80  # The host stops playback this many microframes before capture.
 # Alternate settings of the streaming interfaces: subslot bytes and sample
 # bits. The reference build has alternate setting 1 of capture, and 1 and 2
@@ -21,13 +21,13 @@ DEFAULT = (1, 1)  # Alternate settings of playback and capture.
 MIXER_LOOP = [(60, 0x0100, 0x8000), (60, 0x0140, 0), (51, 0, 16)]
 
 
-def frames(payload, subslot=4):
+def frames(payload, subslot=4, channels=CHANNELS):
     """The frames of a packet. Each sample is the most significant bits of a 32-bit word."""
     if subslot == 4:
-        return iter_unpack("<8I", payload)
+        return iter_unpack(f"<{channels}I", payload)
     if subslot == 2:
-        return (tuple(sample << 16 for sample in frame) for frame in iter_unpack("<8H", payload))
-    size, shift = CHANNELS * subslot, 32 - 8 * subslot
+        return (tuple(sample << 16 for sample in frame) for frame in iter_unpack(f"<{channels}H", payload))
+    size, shift = channels * subslot, 32 - 8 * subslot
     return (tuple(int.from_bytes(payload[i:i + subslot], "little") << shift
                   for i in range(at, at + size, subslot)) for at in range(0, len(payload), size))
 
@@ -361,8 +361,10 @@ class CaptureRetention:
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT):
+    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT,
+                 channels=CHANNELS):
         self.rate = rate
+        self.channels = channels
         self.subslot = {PLAYBACK: FORMATS[alternates[0]][0], CAPTURE: FORMATS[alternates[1]][0]}
         self.signal = Signal(min(FORMATS[alt][1] for alt in alternates))
         # The tones that the host plays on its analogue outputs, as the device captures them.
@@ -431,7 +433,7 @@ class AudioStream:
             self.feedback[value] += 1
             return
 
-        size, remainder = divmod(len(payload), CHANNELS * self.subslot[ep])
+        size, remainder = divmod(len(payload), self.channels * self.subslot[ep])
         assert not remainder and (self.rate - 1) // 8000 <= size <= self.rate // 8000 + 1, (
             tick, ep, len(payload))
         signal = self.signal
@@ -448,12 +450,12 @@ class AudioStream:
         if self.tone and ep == CAPTURE:
             index = tick - self.start
             if plan.first[CAPTURE] + Tone.SETTLE <= index < plan.last[CAPTURE] - Tone.GUARD:
-                for samples in frames(payload, self.subslot[ep]):
+                for samples in frames(payload, self.subslot[ep], self.channels):
                     self.tone.frame(samples)
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
-            for index, samples in enumerate(frames(payload, self.subslot[ep]), self.frames[ep]):
+            for index, samples in enumerate(frames(payload, self.subslot[ep], self.channels), self.frames[ep]):
                 frame = index
                 if ep == CAPTURE:
                     frame -= self.silence + self.muted + self.tail
@@ -539,14 +541,15 @@ class AudioStream:
                 complete = 0 < returned and returned + self.lost <= self.frames[PLAYBACK]
             assert complete, (
                 f"Returned {returned + self.lost} of {self.frames[PLAYBACK]} playback frames")
-            matched = returned * 8
+            matched = returned * self.channels
             if self.schedule and self.schedule.recovery:
                 print(f"Beagle recovery: lost {self.lost}, muted {self.muted}, end tick {self.recovered}")
             print(f"Beagle: {self.silence} silent frames, {matched} matching samples, "
                   f"{self.tail} silent frames after the last playback frame")
 
 
-def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None):
+def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None,
+                channels=CHANNELS):
     """``formats`` has the alternate settings of playback and capture for each stream.
 
     With ``mixer`` the host sets the clock and the mixer loop before the first stream.
@@ -642,7 +645,7 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
                         active.add(control[0])
                         if current is None:
                             current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
-                                                  mode == "analogue", formats[completed])
+                                                  mode == "analogue", formats[completed], channels)
                             if current.loopback and latency is not None:
                                 current.latency = Latency(current.rate, microframes(seconds), schedule)
                     elif not active:

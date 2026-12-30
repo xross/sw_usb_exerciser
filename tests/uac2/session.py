@@ -19,16 +19,17 @@ history = []
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
         recovery=0, prime=0, keep_trace=True, repeat=1, end=0, split=None, formats=None, build=None,
-        mixer=False, latency_limit=None):
+        mixer=False, latency_limit=None, channels=8):
     """The caller reserves both adapters and supplies the two images.
 
     The host runs the list of rates ``repeat`` times in one enumeration.
     ``formats`` gives the alternate settings of playback and capture: one
     pair for all streams, or one pair for each rate. With ``mixer`` the host
     sets the mixer loop of the device and measures it across the streams.
+    ``channels`` is the channel count of the device build, in each direction.
     """
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
-    assert set(rates) <= {44100, 48000, 88200, 96000, 176400, 192000}
+    assert set(rates) <= {16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000}
     assert order or not (jitter or skip or split), "Set a schedule for jitter, missed transactions or split interfaces"
     assert recovery in (0, 1) and (not recovery or (skip and mode == "loopback" and "BEAGLE_SERIAL" in os.environ))
     assert order or not prime
@@ -56,12 +57,13 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
     config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split,
-                           formats, build, mixer)
+                           formats, build, mixer, channels)
     trace = tmp_path / "beagle.tsv"
     error = None
     try:
         run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
-                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"]))
+                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"],
+                                          channels))
         if latency_limit is not None:
             config["latencyLimit"] = latency_limit
             assert len(config["latency"]) == 1

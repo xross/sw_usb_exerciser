@@ -19,39 +19,72 @@ enum { UNITY = 65536, MAX_RATES = 32, MAX_STREAMS = 1024, TAIL = 80 };
  * zero crossings of the tone. */
 enum { MIXER_SETTLE = 4000, MIXER_IDLE = 800, MIXER_JITTER = 3 };
 
-static uint32_t playback[MAX_FRAMES * CHANNELS];
+static uint32_t playback[MAX_FRAMES * MAX_CHANNELS];
 static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
 static uint32_t feedback[XUH_ISO_IN_BUFFER_BYTES / 4];
 
 /* A sample is the most significant bytes of a 32-bit word. On the bus it
- * has the subslot size of its stream, in little-endian order. The eight
- * samples of a frame use a whole number of words. */
+ * has the subslot size of its stream, in little-endian order. A frame has
+ * one sample for each channel. With four or eight channels a frame uses a
+ * whole number of words, and the functions below move words. With other
+ * channel counts they move bytes. */
+static unsigned channels = MAX_CHANNELS;
 static unsigned out_subslot = 4, in_subslot = 4;
 
-static void pack(uint32_t *to, const uint32_t *s, unsigned subslot)
+/* The loops over the channels of a frame are in the time-critical part of a
+ * microframe: at 192 kHz the host makes and checks 25 frames of eight
+ * channels. The functions take the channel count as an argument, and their
+ * callers give the constant MAX_CHANNELS for a device with eight channels,
+ * so that the compiler unrolls these loops. */
+#define FRAME_INLINE static inline __attribute__((always_inline))
+
+FRAME_INLINE void pack(uint8_t *bytes, const uint32_t *s, unsigned subslot, const unsigned channels)
 {
+    if (subslot == 4) {
+        /* A frame is a whole number of words for each channel count. Copy
+         * words: with a byte pointer the compiler calls memcpy(), which is
+         * too slow for eight channels at 192 kHz. */
+        uint32_t *to = (uint32_t *)bytes;
+        for (unsigned i = 0; i < channels; ++i) to[i] = s[i];
+        return;
+    }
+    if (channels % 4) {
+        for (unsigned i = 0; i < channels; ++i)
+            for (unsigned b = 4 - subslot; b < 4; ++b) *bytes++ = s[i] >> (8 * b);
+        return;
+    }
+    uint32_t *to = (uint32_t *)bytes;
     if (subslot == 3) {
-        for (unsigned i = 0; i < CHANNELS; i += 4, to += 3, s += 4) {
+        for (unsigned i = 0; i < channels; i += 4, to += 3, s += 4) {
             to[0] = s[0] >> 8 | (s[1] >> 8) << 24;
             to[1] = s[1] >> 16 | (s[2] >> 8) << 16;
             to[2] = s[2] >> 24 | (s[3] >> 8) << 8;
         }
     } else if (subslot == 2) {
-        for (unsigned i = 0; i < CHANNELS; i += 2) *to++ = s[i] >> 16 | (s[i + 1] >> 16) << 16;
-    } else memcpy(to, s, CHANNELS * 4);
+        for (unsigned i = 0; i < channels; i += 2) *to++ = s[i] >> 16 | (s[i + 1] >> 16) << 16;
+    } else memcpy(to, s, channels * 4);
 }
 
-static void unpack(uint32_t *s, const uint32_t *from, unsigned subslot)
+FRAME_INLINE void unpack(uint32_t *s, const uint8_t *bytes, unsigned subslot, const unsigned channels)
 {
+    if (channels % 4 || subslot == 4) {
+        for (unsigned i = 0; i < channels; ++i) {
+            uint32_t sample = 0;
+            for (unsigned b = 4 - subslot; b < 4; ++b) sample |= (uint32_t)*bytes++ << (8 * b);
+            s[i] = sample;
+        }
+        return;
+    }
+    const uint32_t *from = (const uint32_t *)bytes;
     if (subslot == 3) {
-        for (unsigned i = 0; i < CHANNELS; i += 4, from += 3, s += 4) {
+        for (unsigned i = 0; i < channels; i += 4, from += 3, s += 4) {
             s[0] = from[0] << 8;
             s[1] = (from[0] >> 24) << 8 | from[1] << 16;
             s[2] = (from[1] >> 16) << 8 | from[2] << 24;
             s[3] = from[2] & ~0xffu;
         }
     } else {
-        for (unsigned i = 0; i < CHANNELS; i += 2, ++from) {
+        for (unsigned i = 0; i < channels; i += 2, ++from) {
             s[i] = *from << 16;
             s[i + 1] = *from & ~0xffffu;
         }
@@ -88,6 +121,14 @@ static struct {
 /* Set an interface this number of microframes before its first transaction,
  * and clear it this number after its last one. */
 enum { SPLIT_LEAD = 24, SPLIT_LAG = 8 };
+
+/* SET CUR requests that the host sends in each stream, while the two
+ * interfaces have traffic: the stream microframe, the feature unit, the
+ * control selector (1 mute, 2 volume), the channel (0 is the master channel)
+ * and the value. After the stream the host reads each control back. */
+enum { MAX_CONTROLS = 32, FU_MUTE = 1, FU_VOLUME = 2 };
+static struct Control { unsigned at, unit, selector, channel, value; } controls[MAX_CONTROLS];
+static unsigned n_controls;
 
 static unsigned omitted(unsigned ep)
 {
@@ -187,25 +228,31 @@ static void compare(unsigned ch, uint32_t expected, uint32_t received)
 
 static void check_frame(const uint32_t *data, unsigned tick)
 {
+    /* A volume or mute request changes the samples. The trace checker
+     * knows the gain of each channel, and does the check of the samples. */
+    if (n_controls) {
+        ++checked;
+        return;
+    }
     /* Allow silence while the playback FIFO and I2S path fill. */
     if (!checked && !data[0]) {
-        for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
+        for (unsigned ch = 1; ch < channels; ++ch) compare(ch, 0, data[ch]);
         ++silence;
         return;
     }
     /* After the last playback frame only silence can follow. */
     if (final_frame && checked + lost == final_frame) {
-        for (unsigned ch = 0; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
+        for (unsigned ch = 0; ch < channels; ++ch) compare(ch, 0, data[ch]);
         ++trailing;
         return;
     }
     /* Only the named fault may break continuity, and only for 5 ms after
-     * polling resumes. All eight channel tags and frame numbers must agree.
+     * polling resumes. All channel tags and frame numbers must agree.
      * An omission at the end of a stream has no limit: the device can keep
      * frames that it did not play or send. */
     if (plan.recover && tick >= gap_index && (plan.end || tick < gap_index + gap_length + 40)) {
         if ((plan.gap_count[PLAYBACK] || plan.end) && !data[0]) {
-            for (unsigned ch = 1; ch < CHANNELS; ++ch) compare(ch, 0, data[ch]);
+            for (unsigned ch = 1; ch < channels; ++ch) compare(ch, 0, data[ch]);
             ++muted;
             recovery_tick = tick + 1;
             return;
@@ -224,8 +271,10 @@ static void check_frame(const uint32_t *data, unsigned tick)
         lost = (data[0] >> count_shift) & count_mask;
         first_free = 0;
     }
-    for (unsigned ch = 0; ch < CHANNELS; ++ch)
-        compare(ch, sample(checked + lost, ch), data[ch]);
+    if (channels == MAX_CHANNELS)
+        for (unsigned ch = 0; ch < MAX_CHANNELS; ++ch) compare(ch, sample(checked + lost, ch), data[ch]);
+    else
+        for (unsigned ch = 0; ch < channels; ++ch) compare(ch, sample(checked + lost, ch), data[ch]);
     ++checked;
 }
 
@@ -265,6 +314,7 @@ static int check_signal(unsigned rate)
         printf("First mismatch at capture frame %u channel %u: expected %08x got %08x\n",
                first_frame, first_channel + 1, (unsigned)first_expected, (unsigned)first_received);
     (void)rate;
+    if (n_controls) return !checked;
     /* Every transmitted frame must return. */
     return mismatches || silence > silence_limit || !checked || incomplete;
 }
@@ -417,7 +467,9 @@ static unsigned after_stream(void)
     return (in + 2 * SPLIT_LAG < out ? 0 : AUDIO_CAPTURE) | (out + 2 * SPLIT_LAG < in ? 0 : AUDIO_PLAYBACK);
 }
 
-typedef struct { unsigned at, endpoint, alt; } Event;
+/* A request in a stream: SET_INTERFACE for an endpoint, or SET CUR of a
+ * feature unit control when control is set. */
+typedef struct { unsigned at, endpoint, alt; const struct Control *control; } Event;
 
 /* With the mixer loop, the first analogue output of the device has the tone
  * that the host plays on the first analogue input, not playback channel 1. */
@@ -438,18 +490,21 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
     const unsigned out_packets = plan.last[PLAYBACK] - plan.first[PLAYBACK] - omitted(PLAYBACK);
     const unsigned fb_packets = (plan.last[FEEDBACK] - plan.first[FEEDBACK]) / FB_PERIOD - omitted(FEEDBACK);
     /* SET_INTERFACE requests during the stream, in time order. */
-    Event events[4];
+    Event events[4 + MAX_CONTROLS];
+    static uint32_t value[1];
     unsigned n_events = 0, next_event = 0;
-    enum { IDLE, SETUP, STATUS } control = IDLE;
+    enum { IDLE, SETUP, DATA, STATUS } control = IDLE;
     unsigned ready = before_stream();
     for (unsigned ep = PLAYBACK; ep <= CAPTURE; ++ep) {
         unsigned bit = ep == CAPTURE ? AUDIO_CAPTURE : AUDIO_PLAYBACK;
         if (!plan.last[ep]) continue;
         if (!(before_stream() & bit))
-            events[n_events++] = (Event){plan.first[ep] - SPLIT_LEAD, ep, 1};
+            events[n_events++] = (Event){plan.first[ep] - SPLIT_LEAD, ep, 1, NULL};
         if (!(after_stream() & bit))
-            events[n_events++] = (Event){plan.last[ep] + SPLIT_LAG, ep, 0};
+            events[n_events++] = (Event){plan.last[ep] + SPLIT_LAG, ep, 0, NULL};
     }
+    for (unsigned i = 0; i < n_controls; ++i)
+        events[n_events++] = (Event){controls[i].at, 0, 0, &controls[i]};
 #ifdef UAC2_ANALOGUE
     /* The meter on tile 1 measures the analogue outputs of the device. */
     static const Tone none;
@@ -502,18 +557,35 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
         if (control == IDLE && !status && next_event < n_events &&
                 (int)(XUH_GetNextTick() - plan.start - events[next_event].at) >= 0) {
             const Event *e = &events[next_event];
-            unsigned interface = e->endpoint == CAPTURE ? audio->capture : audio->playback;
-            unsigned alt = e->alt ? audio->alternate[e->endpoint == CAPTURE ? IN_STREAM : OUT_STREAM] : 0;
-            setup[0] = 0x01 | 11 << 8 | alt << 16;  /* SET_INTERFACE */
-            setup[1] = interface;
+            if (e->control) {
+                /* SET CUR to the feature unit, on the AudioControl interface */
+                const unsigned length = e->control->selector == FU_MUTE ? 1 : 2;
+                setup[0] = 0x21 | 1 << 8 | (e->control->selector << 8 | e->control->channel) << 16;
+                setup[1] = (e->control->unit << 8 | (audio->clockIndex & 0xff)) | length << 16;
+            } else {
+                unsigned interface = e->endpoint == CAPTURE ? audio->capture : audio->playback;
+                unsigned alt = e->alt ? audio->alternate[e->endpoint == CAPTURE ? IN_STREAM : OUT_STREAM] : 0;
+                setup[0] = 0x01 | 11 << 8 | alt << 16;  /* SET_INTERFACE */
+                setup[1] = interface;
+            }
             status = XUH_SubmitSetup(host->ep0Out, (uint8_t *)setup);
             if (!status) control = SETUP;
-        } else if (control == SETUP) {
+        } else if (control == SETUP || control == DATA) {
             int n = XUH_PollTransfer(host->ep0Out);
             if (n != XUH_XFER_PENDING) {
-                control = IDLE;
-                if (n < 0) status = n;
-                else if (!(status = XUH_SubmitIn(host->ep0In, (uint8_t *)reply))) control = STATUS;
+                const struct Control *c = events[next_event].control;
+                if (n < 0) {
+                    control = IDLE;
+                    status = n;
+                } else if (control == SETUP && c) {
+                    /* The data stage has the value */
+                    value[0] = c->value;
+                    status = XUH_SubmitOut(host->ep0Out, (uint8_t *)value, c->selector == FU_MUTE ? 1 : 2);
+                    control = status ? IDLE : DATA;
+                } else {
+                    status = XUH_SubmitIn(host->ep0In, (uint8_t *)reply);
+                    control = status ? IDLE : STATUS;
+                }
             }
         } else if (control == STATUS) {
             int n = XUH_PollTransfer(host->ep0In);
@@ -522,7 +594,7 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                 unsigned bit = e->endpoint == CAPTURE ? AUDIO_CAPTURE : AUDIO_PLAYBACK;
                 control = IDLE;
                 if (n) status = n < 0 ? n : XUH_XFER_ERR_PROTOCOL;
-                ready = e->alt ? ready | bit : ready & ~bit;
+                if (!e->control) ready = e->alt ? ready | bit : ready & ~bit;
             }
         }
         if (active_fb) {
@@ -557,7 +629,7 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                     status = submit(&in, CAPTURE, audio->in, capture[in.count & 1], 0);
                     active_in = !status;
                 }
-                const unsigned frame_bytes = CHANNELS * in_subslot;
+                const unsigned frame_bytes = channels * in_subslot;
                 if (n < (int)(min_frames * frame_bytes) || n > (int)(max_frames * frame_bytes) ||
                     n % frame_bytes) {
                     ++bad_in;
@@ -571,11 +643,14 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
                         gap_lost = 0;
                     }
 #endif
-                    for (unsigned i = 0; i < (unsigned)n / 4; i += frame_bytes / 4) {
-                        uint32_t frame[CHANNELS];
-                        if (in_subslot == 4) check_frame(completed + i, in.last - plan.start);
+                    for (unsigned i = 0; i < (unsigned)n; i += frame_bytes) {
+                        uint32_t frame[MAX_CHANNELS];
+                        if (in_subslot == 4) check_frame(completed + i / 4, in.last - plan.start);
                         else {
-                            unpack(frame, completed + i, in_subslot);
+                            if (channels == MAX_CHANNELS)
+                                unpack(frame, (const uint8_t *)completed + i, in_subslot, MAX_CHANNELS);
+                            else
+                                unpack(frame, (const uint8_t *)completed + i, in_subslot, channels);
                             check_frame(frame, in.last - plan.start);
                         }
                     }
@@ -587,11 +662,19 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
             fraction += speed;
             unsigned frames = fraction >> 16;
             fraction &= UNITY - 1;
-            const unsigned frame_bytes = CHANNELS * out_subslot;
-            for (unsigned i = 0; i < frames; ++i) {
-                uint32_t frame[CHANNELS];
-                for (unsigned ch = 0; ch < CHANNELS; ++ch) frame[ch] = sample(sent + i, ch);
-                pack(playback + i * frame_bytes / 4, frame, out_subslot);
+            const unsigned frame_bytes = channels * out_subslot;
+            if (channels == MAX_CHANNELS) {
+                for (unsigned i = 0; i < frames; ++i) {
+                    uint32_t frame[MAX_CHANNELS];
+                    for (unsigned ch = 0; ch < MAX_CHANNELS; ++ch) frame[ch] = sample(sent + i, ch);
+                    pack((uint8_t *)playback + i * frame_bytes, frame, out_subslot, MAX_CHANNELS);
+                }
+            } else {
+                for (unsigned i = 0; i < frames; ++i) {
+                    uint32_t frame[MAX_CHANNELS];
+                    for (unsigned ch = 0; ch < channels; ++ch) frame[ch] = sample(sent + i, ch);
+                    pack((uint8_t *)playback + i * frame_bytes, frame, out_subslot, channels);
+                }
             }
             status = submit(&out, PLAYBACK, audio->out, playback, frames * frame_bytes);
             active_out = !status;
@@ -622,6 +705,34 @@ static int stream(const Audio *audio, XUH_Host *host, unsigned packets)
             out.errors || in.errors || fb.errors || bad_in || bad_fb ||
            abs((int)received - (int)((unsigned long long)in_packets * rate / MICROFRAMES)) > (int)(packets / 100) ||
            abs((int)sent - (int)((unsigned long long)out_packets * rate / MICROFRAMES)) > (int)(packets / 100);
+}
+
+/* After a stream, each control must have the last value that the host gave it. */
+static int read_controls(const Audio *audio, XUH_Host *host)
+{
+    int bad = 0;
+    for (unsigned i = 0; i < n_controls; ++i) {
+        const struct Control *c = &controls[i];
+        int last = 1;
+        for (unsigned j = i + 1; j < n_controls; ++j)
+            if (controls[j].unit == c->unit && controls[j].selector == c->selector &&
+                controls[j].channel == c->channel) last = 0;
+        if (!last) continue;
+        const unsigned length = c->selector == FU_MUTE ? 1 : 2;
+        uint32_t reply = 0;
+        unsigned received = 0;
+        XUH_Status status = XUH_Host_ControlIn(host, 0xa1, 1, c->selector << 8 | c->channel,
+                                               c->unit << 8 | (audio->clockIndex & 0xff),
+                                               (uint8_t *)&reply, length, &received);
+        if (status != XUH_OK || received != length || reply != c->value) {
+            printf("Control unit %u selector %u channel %u: set %u, read %u (status %d, %u bytes)\n",
+                   c->unit, c->selector, c->channel, c->value, (unsigned)reply, status, received);
+            bad = 1;
+        }
+    }
+    if (n_controls)
+        printf("Controls: %u requests in the stream, read back %s\n", n_controls, bad ? "with errors" : "correctly");
+    return bad;
 }
 
 static unsigned argument(const char *arg)
@@ -686,11 +797,32 @@ void exercise(chanend c_out[2], chanend c_in[3])
         ++argv;
         --argc;
     }
+    /* After the sample rates: set=AT:UNIT:SELECTOR:CHANNEL:VALUE for each
+     * SET CUR request of a stream, in the order of AT. */
+    const int all = argc;
+    while (argc > 3 && !strncmp(argv[argc - 1], "set=", 4)) --argc;
+    for (int i = argc; i < all && n_controls < MAX_CONTROLS; ++i) {
+        unsigned field[5] = {0, 0, 0, 0, 0}, n = 0;
+        for (const char *c = argv[i] + 4; *c && n < 5; ++c) {
+            if (*c == ':') ++n;
+            else if (*c >= '0' && *c <= '9') field[n] = field[n] * 10 + (unsigned)(*c - '0');
+            else n = 9;
+        }
+        if (n != 4 || (field[2] != FU_MUTE && field[2] != FU_VOLUME) || field[3] > MAX_CHANNELS || field[4] > 0xffff) {
+            puts("FAIL: invalid control request");
+            exit(1);
+        }
+        controls[n_controls++] = (struct Control){field[0], field[1], field[2], field[3], field[4]};
+    }
     unsigned ms = 2000, repeat = 1, count = 1;
     unsigned rates[MAX_RATES] = {48000};
     static unsigned alternates[MAX_RATES][2] = {{1, 1}};
     int first_rate = 3;
     if (argc > 3 && !strcmp(argv[3], "timed")) first_rate = 23;
+    if (n_controls && first_rate != 23) {
+        puts("FAIL: control requests in a stream require a schedule");
+        exit(1);
+    }
     if (argc < 0 || (argc > 1 && argc <= first_rate) || argc > MAX_RATES + first_rate) {
         puts("FAIL: expected stream length, repeats and up to 32 sample rates");
         exit(1);
@@ -784,9 +916,10 @@ void exercise(chanend c_out[2], chanend c_in[3])
         plan.last[CAPTURE] = plan.last[FEEDBACK] = packets;
         plan.last[PLAYBACK] = packets - TAIL;
     }
+    /* The device decides which rates it supports. The host has buffers for
+     * the packets of 192 kHz. */
     for (unsigned i = 0; i < count; ++i) {
-        unsigned r = rates[i];
-        if (r != 44100 && r != 48000 && r != 88200 && r != 96000 && r != 176400 && r != 192000) {
+        if (rates[i] > 192000) {
             puts("FAIL: unsupported sample rate");
             exit(1);
         }
@@ -807,6 +940,7 @@ void exercise(chanend c_out[2], chanend c_in[3])
         printf("FAIL: UAC2 init %d\n", status);
         exit(1);
     }
+    channels = audio.channels;
 #ifdef UAC2_ANALOGUE
     if (mixer_loop) {
         /* A new sample rate stops the audio of the device. Set the rate and
@@ -855,6 +989,7 @@ void exercise(chanend c_out[2], chanend c_in[3])
         }
         int result = stream(&audio, &host, packets);
         status = audio_stop(&audio, &host, after_stream());
+        if (!result && status == XUH_OK) result = read_controls(&audio, &host);
         if (result || status != XUH_OK) {
             printf("FAIL: UAC2 stream %d stop %d\n", result, status);
             exit(1);
