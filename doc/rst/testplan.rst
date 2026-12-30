@@ -133,7 +133,7 @@ Streaming
    When the host sets the volume or the mute control of a feature unit while
    the device streams, each channel shall get its new gain not later than
    10 ms after the request, and shall not go back to the gain before it. The
-   gain of a sample shall be that of its volume, within 0.2 % or four steps
+   gain of a sample shall be that of its volume, within 0.2 % or one step
    of a 24-bit sample. The device shall not lose or repeat a frame, and
    shall report the value of each control that the host set.
 

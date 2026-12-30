@@ -87,7 +87,7 @@ class Gains:
     """
 
     WINDOW = 80
-    RELATIVE, ABSOLUTE = 0.002, 1024  # Tolerance of a sample: 0.2 %, or four steps of a 24-bit sample.
+    RELATIVE, ABSOLUTE = 0.002, 256  # Tolerance of a sample: 0.2 %, or one step of a 24-bit sample.
 
     def __init__(self, channels):
         self.channels = channels
