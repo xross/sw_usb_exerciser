@@ -5,6 +5,8 @@ the sample rates. Without the test bench every case is skipped.
 """
 import pytest
 
+from .trace import Control
+
 FIXED = "IN:14,FB:42,OUT:70"
 spec = pytest.mark.testplan
 
@@ -237,3 +239,45 @@ def test_stereo_single_gap(uac2_stereo, stereo_rate, skip):
 @spec("S_STEREO_GAPS")
 def test_stereo_gap_sweep(uac2_stereo, stereo_rate, endpoint):
     uac2_stereo([stereo_rate], seconds=5, order=FIXED, skip=f"{endpoint}:sweep", recovery=1)
+
+
+# Volume and mute requests while the stream has traffic, 125 ms apart. Channel
+# 0 is the master channel. The stream has 16000 microframes.
+CONTROLS = {
+    "volume-and-mute": [
+        Control(2000, "OUT", 1, "volume", -6),
+        Control(3000, "OUT", 2, "volume", -20),
+        Control(4000, "OUT", 0, "volume", -10),
+        Control(5000, "OUT", 1, "mute", 1),
+        Control(6000, "OUT", 0, "mute", 1),
+        Control(7000, "OUT", 0, "mute", 0),
+        Control(8000, "IN", 1, "volume", -12),
+        Control(9000, "IN", 0, "mute", 1),
+        Control(10000, "IN", 0, "mute", 0),
+        Control(11000, "OUT", 1, "mute", 0),
+        Control(12000, "OUT", 0, "volume", 0),
+        Control(13000, "IN", 2, "volume", None),
+    ],
+    "playback-volume-steps": [
+        Control(2000 + 1000 * i, "OUT", 0, "volume", db)
+        for i, db in enumerate([-1, -2, -3, -6, -12, -18, -24, -36, -48, -60, -30, 0])
+    ],
+    "capture-volume-steps": [
+        Control(2000 + 1000 * i, "IN", 0, "volume", db)
+        for i, db in enumerate([-1, -2, -3, -6, -12, -18, -24, -36, -48, -60, -30, 0])
+    ],
+}
+controls = pytest.mark.parametrize("requests", [pytest.param(v, id=k) for k, v in CONTROLS.items()])
+
+
+@controls
+@spec("S_VOLUME")
+def test_volume_requests(uac2, rate, requests):
+    uac2([rate], seconds=2, order=FIXED, controls=requests)
+
+
+@controls
+@pytest.mark.parametrize("stereo_rate", [16000, 48000])
+@spec("S_STEREO_VOLUME")
+def test_stereo_volume_requests(uac2_stereo, stereo_rate, requests):
+    uac2_stereo([stereo_rate], seconds=2, order=FIXED, controls=requests)
