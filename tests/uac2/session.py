@@ -5,7 +5,7 @@ import re
 
 from common.session import run_pair
 from .latency import check_recovery
-from .report import BUILDS, configuration, publish
+from .report import BUILDS, PROFILES, configuration, publish
 from .trace import FORMATS, Schedule, check_trace, microframes
 
 
@@ -47,12 +47,14 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
         "Only the analogue test can check a stream with one interface")
     assert not mixer or (mode == "analogue" and len(set(rates)) == 1), (
         "The mixer loop requires the analogue test and one sample rate")
-    app = "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2"
-    host_xe = Path(__file__).resolve().parents[2] / app / "bin" / f"{app}.xe"
     build = build or ("analogue" if mode == "analogue" else "reference")
+    profile = PROFILES.get(build, {})
+    assert mode == "loopback" or not profile, "This build has the loopback host application only"
+    app = profile.get("app", "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2")
+    host_xe = Path(__file__).resolve().parents[2] / app / "bin" / f"{app}.xe"
     device_xe = Path(os.environ[BUILDS[build][0]])
     marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
-    arguments = [ms, repeat, *(["mixer"] if mixer else []), *args, *base]
+    arguments = [ms, repeat, *(["mixer"] if mixer else ["monitor"] if profile.get("monitor") else []), *args, *base]
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
     config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split,
@@ -61,7 +63,8 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     error = None
     try:
         run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
-                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"]))
+                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"],
+                                          config["channels"], config["transactions"], config["monitor"]))
         if latency_limit is not None:
             config["latencyLimit"] = latency_limit
             assert len(config["latency"]) == 1

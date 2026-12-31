@@ -20,12 +20,13 @@ enum { UNITY = 65536, MAX_RATES = 32, MAX_STREAMS = 1024, TAIL = 80 };
 enum { MIXER_SETTLE = 4000, MIXER_IDLE = 800, MIXER_JITTER = 3 };
 
 static uint32_t playback[MAX_FRAMES * CHANNELS];
-static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES / 4];
+/* Room for an endpoint with three transactions in a microframe */
+static uint32_t capture[2][XUH_ISO_IN_BUFFER_BYTES_FOR(2u << 11) / 4];
 static uint32_t feedback[XUH_ISO_IN_BUFFER_BYTES / 4];
 
 /* A sample is the most significant bytes of a 32-bit word. On the bus it
- * has the subslot size of its stream, in little-endian order. The eight
- * samples of a frame use a whole number of words. */
+ * has the subslot size of its stream, in little-endian order. The samples
+ * of a frame use a whole number of words: CHANNELS is a multiple of four. */
 static unsigned out_subslot = 4, in_subslot = 4;
 
 static void pack(uint32_t *to, const uint32_t *s, unsigned subslot)
@@ -156,9 +157,14 @@ static uint32_t sample(unsigned frame, unsigned channel)
     return ((channel + 1) << tag_shift) | ((frame & count_mask) << count_shift);
 }
 
-/* A stream with 16-bit samples in one direction returns only 16 bits. */
+/* A stream with 16-bit samples in one direction returns only 16 bits. Its
+ * channel tag has four bits. */
 static void set_signal(unsigned bits)
 {
+    if (bits < 24 && CHANNELS > 15) {
+        puts("FAIL: 16-bit samples cannot identify more than 15 channels");
+        exit(1);
+    }
     count_shift = bits < 24 ? 16 : 8;
     count_mask = bits < 24 ? 0xfff : 0x1ffff;
     tag_shift = bits < 24 ? 28 : 25;
@@ -200,7 +206,7 @@ static void check_frame(const uint32_t *data, unsigned tick)
         return;
     }
     /* Only the named fault may break continuity, and only for 5 ms after
-     * polling resumes. All eight channel tags and frame numbers must agree.
+     * polling resumes. All the channel tags and frame numbers must agree.
      * An omission at the end of a stream has no limit: the device can keep
      * frames that it did not play or send. */
     if (plan.recover && tick >= gap_index && (plan.end || tick < gap_index + gap_length + 40)) {
@@ -422,6 +428,9 @@ typedef struct { unsigned at, endpoint, alt; } Event;
 /* With the mixer loop, the first analogue output of the device has the tone
  * that the host plays on the first analogue input, not playback channel 1. */
 static unsigned mixer_loop;
+/* With the monitor, the device returns each playback channel from its mixer,
+ * not from its audio inputs. */
+static unsigned monitor;
 
 static void wait_microframes(unsigned count)
 {
@@ -678,9 +687,11 @@ void exercise(chanend c_out[2], chanend c_in[3])
     static char *arguments[256];
     char **argv = arguments;
     int argc = _get_cmdline(arguments, sizeof(arguments));
-    /* "mixer" before the schedule selects the mixer loop of the device. */
-    if (argc > 3 && !strcmp(argv[3], "mixer")) {
-        mixer_loop = 1;
+    /* "mixer" before the schedule selects the mixer loop of the device, and
+     * "monitor" the return of the playback channels from its mixer. */
+    if (argc > 3 && (!strcmp(argv[3], "mixer") || !strcmp(argv[3], "monitor"))) {
+        mixer_loop = argv[3][1] == 'i';
+        monitor = !mixer_loop;
         argv[3] = argv[2];
         argv[2] = argv[1];
         ++argv;
@@ -806,6 +817,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
     if (status != XUH_OK) {
         printf("FAIL: UAC2 init %d\n", status);
         exit(1);
+    }
+    if (monitor) {
+        status = audio_monitor_playback(&audio, &host);
+        if (status != XUH_OK) {
+            printf("FAIL: capture channel map %d\n", status);
+            exit(1);
+        }
     }
 #ifdef UAC2_ANALOGUE
     if (mixer_loop) {

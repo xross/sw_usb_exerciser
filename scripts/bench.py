@@ -31,9 +31,9 @@ def build_images(job, suite):
     jobs = job["bench"]["jobs"]
     build(HOST, WORK / "build-host", jobs, suite["host_options"])
     app = WORK / "device" / suite["device_app"]
-    target = suite["target"]
-    image = app / "bin" / target / f"{app.name}_{target}.xe"
     for name, variant in suite["images"].items():
+        target = variant.get("target", suite["target"])
+        image = app / "bin" / target / f"{app.name}_{target}.xe"
         # XCommon CMake also writes pre-compilation analysis into the source
         # tree. A new CMake build directory alone can reuse another variant's
         # XC analysis, even when the compiler definitions have changed.

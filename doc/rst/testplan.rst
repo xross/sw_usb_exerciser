@@ -104,6 +104,20 @@ Streaming
    different alternate setting for each direction and for each stream. No
    sample of an earlier stream shall appear in a later stream.
 
+.. req:: 32 channels with two transactions in a microframe
+   :id: R_CHANNELS32
+   :status: supported
+   :tags: streaming
+
+   The device build with 32 channels of TDM in each direction and eight
+   mixes shall meet :need:`R_STREAM`, :need:`R_FEEDBACK`, :need:`R_START`
+   and :need:`R_STOP` on all 32 channels at 44.1, 48, 88.2 and 96 kHz. Each
+   data endpoint of this build has two transactions in a microframe (a
+   high-bandwidth endpoint). When the frames of a microframe are more than
+   one transaction can contain, the first transaction has the maximum
+   number of bytes and the second transaction has the remaining bytes.
+   AudioHub shall not miss the time of an LRCLK edge.
+
 .. req:: Mixer continues without USB streams
    :id: R_MIXER
    :status: supported
@@ -521,6 +535,46 @@ Streaming tests
 
    Pass criteria: as :need:`S_FORMAT`, for each of the eight streams. Each
    stream starts at frame 0 and contains no sample of an earlier stream.
+
+.. test-spec:: Loopback with 32 channels
+   :id: S_CHANNELS32
+   :status: implemented
+   :tags: streaming
+   :specifies: R_CHANNELS32
+   :rate: 44100, 48000, 88200, 96000
+
+   This test uses the device build with 32 channels and its host application
+   (see :doc:`testbench`). The codecs of the board cannot return 32
+   channels. Before the stream, the host sets the capture channel map of the
+   device (unit 52): each capture channel has the playback channel of the
+   same number, from the mixer of the device. The samples thus go through
+   the USB buffers and the mixer, and not through the I2S pins. The device
+   build has the LRCLK check of AudioHub: the device stops if AudioHub
+   misses the time of an LRCLK edge, and the stream then fails.
+
+   One stream of 2 s with the normal host scheduler. At 44.1 kHz each
+   microframe has one transaction of each data endpoint. At 48 kHz a
+   microframe with seven frames has two. At 88.2 and 96 kHz each microframe
+   has two.
+
+   Pass criteria: the common criteria, for all 32 channels. In a microframe
+   with two transactions, the data PIDs are MDATA then DATA1 for playback,
+   and DATA1 then DATA0 for capture. A microframe with one transaction has
+   DATA0. The two transactions are in the same microframe. The host sets
+   the map of each of the 32 capture channels.
+
+.. test-spec:: Sustained loopback with 32 channels
+   :id: S_CHANNELS32_SOAK
+   :status: implemented
+   :tags: streaming
+   :specifies: R_CHANNELS32
+   :rate: 96000
+
+   The device build and host application of :need:`S_CHANNELS32`. One
+   stream of 60 s at 96 kHz: 12 or 13 frames of 32 channels in each
+   microframe in each direction, which is the maximum load of this build.
+
+   Pass criteria: as :need:`S_CHANNELS32`.
 
 .. test-spec:: Repeated restarts
    :id: S_CYCLING
@@ -942,6 +996,19 @@ They do not use hardware.
    It must fail a trace in which a SET_INTERFACE request selects a
    different alternate setting from that of the test.
 
+.. test-spec:: Checker joins the transactions of a microframe
+   :id: S_CHK_HIGH_BANDWIDTH
+   :status: implemented
+   :tags: test-bench
+   :specifies: R_CHECKER
+
+   The checker must accept a stream of 32 channels in which each microframe
+   has two transactions of each data endpoint. It must reject that stream as
+   a stream of the reference profile. It must reject an incorrect data PID
+   in the last playback transaction and in the first capture transaction,
+   a second transaction that is in the next microframe, and a session in
+   which the host does not set the capture channel map of each channel.
+
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG
    :status: implemented
@@ -961,11 +1028,14 @@ Not covered
 This plan does not test:
 
 * full-speed operation and USB Audio Class 1.0;
-* high-bandwidth isochronous endpoints (more than one transaction for each
-  microframe);
-* other channel counts and device configurations. With eight channels a
-  packet always has an even number of samples, thus the tests do not send
-  or receive a packed 24-bit packet with an odd number of samples;
+* high-bandwidth isochronous endpoints with three transactions in a
+  microframe;
+* timed schedules, gaps, independent interfaces and other stream formats
+  with the 32-channel device build;
+* other channel counts and device configurations. With eight or 32
+  channels a packet always has an even number of samples, thus the tests
+  do not send or receive a packed 24-bit packet with an odd number of
+  samples;
 * 32-bit samples, DSD and DSD over PCM (a simulator test in ``lib_xua``
   checks the order of the DSD bits);
 * the mixer with ``XUA_LOW_POWER_NON_STREAMING`` set, mix levels, and

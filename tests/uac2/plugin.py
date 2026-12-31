@@ -85,6 +85,12 @@ def uac2_formats(tmp_path):
     return session(tmp_path, "loopback", "formats", "device build with stream formats")
 
 
+@pytest.fixture
+def uac2_channels32(tmp_path):
+    """Run one loopback session with the 32-channel device build and its host application."""
+    return session(tmp_path, "loopback", "channels32", "32-channel device build")
+
+
 def pytest_sessionfinish(session):
     # The test report includes this file next to the JUnit results.
     xml = session.config.getoption("xmlpath")

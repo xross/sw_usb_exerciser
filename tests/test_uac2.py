@@ -21,5 +21,6 @@ def test_uac2(tmp_path):
                      end=int(env.get("XUH_AUDIO_END", "0")),
                      split=env.get("XUH_AUDIO_SPLIT"),
                      formats=(formats[0] if len(formats) == 1 else formats) or None,
-                     build="formats" if formats else "mixer" if env.get("XUH_AUDIO_MIXER") else None,
+                     build=env.get("XUH_AUDIO_BUILD") or
+                     ("formats" if formats else "mixer" if env.get("XUH_AUDIO_MIXER") else None),
                      mixer=bool(env.get("XUH_AUDIO_MIXER")))

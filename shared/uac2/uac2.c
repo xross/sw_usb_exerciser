@@ -64,12 +64,21 @@ static XUH_Status check_format(XUH_Host *host, Audio *audio, unsigned control,
            audio->formats[IN_STREAM][1].subslot ? XUH_OK : XUH_ERR_UNSUPPORTED;
 }
 
-/* An endpoint has one configuration for all alternate settings. */
-static XUH_Status bind_iso(XUH_Host *host, const XUH_EndpointInfo *ep, unsigned capacity, XUH_Ep *slot)
+/* The bytes of an endpoint in a microframe. A high-bandwidth endpoint has
+ * two or three transactions: bits 12 and 11 of wMaxPacketSize give their
+ * number after the first, and bits 10 to 0 the bytes of one. */
+static unsigned interval_bytes(unsigned maxPacketSize)
+{
+    return (maxPacketSize & 0x7ffu) * (((maxPacketSize >> 11) & 3u) + 1);
+}
+
+/* An endpoint has one configuration for all alternate settings: the
+ * wMaxPacketSize of the one with the most bytes. */
+static XUH_Status bind_iso(XUH_Host *host, const XUH_EndpointInfo *ep, unsigned maxPacketSize, XUH_Ep *slot)
 {
     XUH_Status status = XUH_Host_ClaimEndpoint(host, ep->address, slot);
     if (status != XUH_OK) return status;
-    if (XUH_ConfigureIsoEndpoint(*slot, capacity, ep->interval))
+    if (XUH_ConfigureIsoEndpoint(*slot, maxPacketSize, ep->interval))
         return XUH_ERR_UNSUPPORTED;
     return XUH_OK;
 }
@@ -120,7 +129,7 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
     XUH_Status status = check_format(host, audio, device->interfaces[ac].number, &audio->clockIndex);
     if (status != XUH_OK) return status;
     /* The packet size of the same endpoints in each alternate setting. */
-    unsigned capacity[2] = {0, 0};
+    unsigned capacity[2] = {0, 0}, packet[2] = {0, 0};
     for (unsigned i = 0; i < device->interfaceCount; ++i) {
         const XUH_InterfaceInfo *itf = &device->interfaces[i];
         unsigned direction = itf->number == audio->capture ? IN_STREAM : OUT_STREAM;
@@ -129,22 +138,27 @@ XUH_Status audio_init(Audio *audio, XUH_Host *host, const XUH_Device *device)
         Format *format = &audio->formats[direction][itf->alternate];
         for (unsigned j = 0; j < itf->endpointCount; ++j) {
             const XUH_EndpointInfo *ep = &itf->endpoints[j];
-            if (ep->address == (direction == IN_STREAM ? in : out)->address && ep->attributes == ISO_ASYNC)
-                format->capacity = ep->maxPacketSize;
+            if (ep->address == (direction == IN_STREAM ? in : out)->address && ep->attributes == ISO_ASYNC) {
+                format->packet = ep->maxPacketSize;
+                format->capacity = interval_bytes(ep->maxPacketSize);
+            }
         }
         /* An alternate setting without the data endpoint cannot stream. */
         if (!format->capacity) format->subslot = 0;
-        if (format->subslot && format->capacity > capacity[direction]) capacity[direction] = format->capacity;
+        if (format->subslot && format->capacity > capacity[direction]) {
+            capacity[direction] = format->capacity;
+            packet[direction] = format->packet;
+        }
         if (format->subslot)
-            printf("UAC2: %s alternate %u, %u-byte subslots, %u bits, %u-byte packets\n",
+            printf("UAC2: %s alternate %u, %u-byte subslots, %u bits, %u-byte packets, %u in a microframe\n",
                    direction == IN_STREAM ? "IN" : "OUT", (unsigned)itf->alternate, format->subslot,
-                   format->bits, format->capacity);
+                   format->bits, format->packet & 0x7ffu, format->capacity / (format->packet & 0x7ffu));
     }
     status = audio_select(audio, 1, 1);
     if (status != XUH_OK) return status;
-    status = bind_iso(host, out, capacity[OUT_STREAM], &audio->out);
+    status = bind_iso(host, out, packet[OUT_STREAM], &audio->out);
     if (status != XUH_OK) return status;
-    status = bind_iso(host, in, capacity[IN_STREAM], &audio->in);
+    status = bind_iso(host, in, packet[IN_STREAM], &audio->in);
     if (status != XUH_OK) return status;
     printf("UAC2: clock %u, OUT %02x IN %02x feedback %02x\n",
            audio->clockIndex >> 8, out->address, in->address, fb->address);
@@ -197,6 +211,22 @@ XUH_Status audio_mixer_loop(const Audio *audio, XUH_Host *host)
         XUH_Status status = XUH_Host_ControlOut(host, 0x21, CUR, requests[i].value,
                                                 requests[i].unit << 8 | (audio->clockIndex & 0xff),
                                                 (const uint8_t *)&requests[i].data, 2);
+        if (status != XUH_OK) return status;
+    }
+    return XUH_OK;
+}
+
+XUH_Status audio_monitor_playback(const Audio *audio, XUH_Host *host)
+{
+    /* The capture channel map of lib_xua. The sources of a capture channel
+     * are the playback channels, then the inputs of the device, then the
+     * mixes. */
+    enum { CAPTURE_MAP = 52 };
+    for (unsigned channel = 0; channel < CHANNELS; ++channel) {
+        const uint16_t source = (uint16_t)channel;
+        XUH_Status status = XUH_Host_ControlOut(host, 0x21, CUR, channel,
+                                                CAPTURE_MAP << 8 | (audio->clockIndex & 0xff),
+                                                (const uint8_t *)&source, 2);
         if (status != XUH_OK) return status;
     }
     return XUH_OK;

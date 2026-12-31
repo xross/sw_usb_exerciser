@@ -85,6 +85,19 @@ def test_mixer_loop_continues(mixer, rate, split):
     mixer([rate, rate], seconds=1, order=FIXED, split=split)
 
 
+# The device build with 32 channels in each direction. The frames of a
+# microframe need two transactions at 88.2 and 96 kHz, and in some
+# microframes at 48 kHz.
+@spec("S_CHANNELS32")
+def test_32_channels(uac2_channels32, rate):
+    uac2_channels32([rate])
+
+
+@spec("S_CHANNELS32_SOAK")
+def test_32_channels_soak(uac2_channels32, rate):
+    uac2_channels32([rate], seconds=60)
+
+
 # Alternate settings of playback and capture. 1: 24 bits in four bytes,
 # 2: 16 bits in two bytes, 3: 24 bits in three bytes.
 @pytest.mark.parametrize("alternates", [

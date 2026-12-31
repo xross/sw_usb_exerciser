@@ -1,9 +1,14 @@
-"""Check a Beagle USB 480 trace of the eight-channel reference profile offline."""
+"""Check a Beagle USB 480 trace of the reference profile offline.
+
+The reference profile has eight channels and one transaction of each
+endpoint in a microframe. A build can have more channels, and
+high-bandwidth endpoints with up to three transactions in a microframe.
+"""
 from bisect import bisect_right
 from collections import Counter
 from struct import iter_unpack
 
-from common.usb import ACK, DATA0, DATA1, IN, NAK, OUT, SETUP, SOF, ack_gap_ns, microframes, packets
+from common.usb import ACK, DATA0, DATA1, DATA2, IN, MDATA, NAK, OUT, SETUP, SOF, ack_gap_ns, microframes, packets
 from .latency import Latency
 
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
@@ -21,13 +26,13 @@ DEFAULT = (1, 1)  # Alternate settings of playback and capture.
 MIXER_LOOP = [(60, 0x0100, 0x8000), (60, 0x0140, 0), (51, 0, 16)]
 
 
-def frames(payload, subslot=4):
+def frames(payload, subslot=4, channels=CHANNELS):
     """The frames of a packet. Each sample is the most significant bits of a 32-bit word."""
     if subslot == 4:
-        return iter_unpack("<8I", payload)
+        return iter_unpack(f"<{channels}I", payload)
     if subslot == 2:
-        return (tuple(sample << 16 for sample in frame) for frame in iter_unpack("<8H", payload))
-    size, shift = CHANNELS * subslot, 32 - 8 * subslot
+        return (tuple(sample << 16 for sample in frame) for frame in iter_unpack(f"<{channels}H", payload))
+    size, shift = channels * subslot, 32 - 8 * subslot
     return (tuple(int.from_bytes(payload[i:i + subslot], "little") << shift
                   for i in range(at, at + size, subslot)) for at in range(0, len(payload), size))
 
@@ -361,8 +366,12 @@ class CaptureRetention:
 class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
-    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT):
+    def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT,
+                 channels=CHANNELS):
         self.rate = rate
+        self.channels = channels
+        assert channels <= 15 or all(FORMATS[alt][1] >= 24 for alt in alternates), (
+            "16-bit samples cannot identify more than 15 channels")
         self.subslot = {PLAYBACK: FORMATS[alternates[0]][0], CAPTURE: FORMATS[alternates[1]][0]}
         self.signal = Signal(min(FORMATS[alt][1] for alt in alternates))
         # The tones that the host plays on its analogue outputs, as the device captures them.
@@ -431,7 +440,7 @@ class AudioStream:
             self.feedback[value] += 1
             return
 
-        size, remainder = divmod(len(payload), CHANNELS * self.subslot[ep])
+        size, remainder = divmod(len(payload), self.channels * self.subslot[ep])
         assert not remainder and (self.rate - 1) // 8000 <= size <= self.rate // 8000 + 1, (
             tick, ep, len(payload))
         signal = self.signal
@@ -448,12 +457,12 @@ class AudioStream:
         if self.tone and ep == CAPTURE:
             index = tick - self.start
             if plan.first[CAPTURE] + Tone.SETTLE <= index < plan.last[CAPTURE] - Tone.GUARD:
-                for samples in frames(payload, self.subslot[ep]):
+                for samples in frames(payload, self.subslot[ep], self.channels):
                     self.tone.frame(samples)
         if self.loopback:
             # Check both directions against the same sequence, independent of
             # packet boundaries. Only the first IN frames can be silent.
-            for index, samples in enumerate(frames(payload, self.subslot[ep]), self.frames[ep]):
+            for index, samples in enumerate(frames(payload, self.subslot[ep], self.channels), self.frames[ep]):
                 frame = index
                 if ep == CAPTURE:
                     frame -= self.silence + self.muted + self.tail
@@ -539,17 +548,22 @@ class AudioStream:
                 complete = 0 < returned and returned + self.lost <= self.frames[PLAYBACK]
             assert complete, (
                 f"Returned {returned + self.lost} of {self.frames[PLAYBACK]} playback frames")
-            matched = returned * 8
+            matched = returned * self.channels
             if self.schedule and self.schedule.recovery:
                 print(f"Beagle recovery: lost {self.lost}, muted {self.muted}, end tick {self.recovered}")
             print(f"Beagle: {self.silence} silent frames, {matched} matching samples, "
                   f"{self.tail} silent frames after the last playback frame")
 
 
-def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None):
+def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None,
+                channels=CHANNELS, transactions=1, monitor=False):
     """``formats`` has the alternate settings of playback and capture for each stream.
 
     With ``mixer`` the host sets the clock and the mixer loop before the first stream.
+    ``channels`` and ``transactions`` are those of the device build: the
+    channels of each direction, and the transactions that a data endpoint
+    can have in a microframe. With ``monitor`` the host sets the capture
+    channel map (unit 52): each capture channel has its playback channel.
     """
     # Expected controls for 2AMi8o8xxxxxx: clock 41, capture interface 2,
     # playback interface 1. Check completion of each status stage as well.
@@ -583,6 +597,9 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
     current = None
     control = None
     completed = 0
+    # The transactions so far of a microframe of a high-bandwidth endpoint:
+    # the microframe, then the token offset, time, PID and data of each.
+    partial = {}
     for start, token in stream:
         assert len(token) == 3, f"Unexpected packet at tick {start}: {token[:8].hex()}"
         pid, fields = token[0], int.from_bytes(token[1:], "little")
@@ -642,7 +659,7 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
                         active.add(control[0])
                         if current is None:
                             current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
-                                                  mode == "analogue", formats[completed])
+                                                  mode == "analogue", formats[completed], channels)
                             if current.loopback and latency is not None:
                                 current.latency = Latency(current.rate, microframes(seconds), schedule)
                     elif not active:
@@ -656,17 +673,40 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
 
         ep |= 0x80 if pid == IN else 0
         assert address and fields & 0x7f == address, f"Wrong device at tick {start}"
-        assert ep in PERIOD and pid != SETUP and data[0] == DATA0, start
+        assert ep in PERIOD and pid != SETUP, start
         assert current is not None, f"ISO outside active stream at tick {tick}"
         assert interface[CAPTURE if ep == CAPTURE else PLAYBACK] in active, (
             f"EP {ep:02x} at tick {tick}: its interface is not active")
+        # Each OUT transaction but the last has MDATA, and the PID of the last
+        # one gives their number. For IN the first PID gives the number, and
+        # the PIDs go down to DATA0. Feedback has one transaction.
+        at, parts = partial.pop(ep, (tick, []))
+        assert at == tick, f"Microframe {at}, EP {ep:02x}: {len(parts)} transactions, and the last is not there"
+        parts.append((start - sof, start, data[0], data[1:-2]))
+        pids = [part[2] for part in parts]
+        limit = 1 if ep == FEEDBACK else transactions
+        if pid == OUT:
+            more = data[0] == MDATA
+            valid = pids == [MDATA] * (len(parts) - 1) + [MDATA if more else (DATA0, DATA1, DATA2)[len(parts) - 1]]
+        else:
+            order = {DATA0: [DATA0], DATA1: [DATA1, DATA0], DATA2: [DATA2, DATA1, DATA0]}.get(pids[0], [])
+            more = len(parts) < len(order)
+            valid = pids == order[:len(parts)]
+        assert valid and len(parts) + more <= limit, (
+            f"Microframe {tick}, EP {ep:02x}: data PIDs {' '.join(f'{p:02x}' for p in pids)}, "
+            f"with {limit} in a microframe")
+        if more:
+            partial[ep] = (tick, parts)
+            continue
         try:
-            current.record(tick, start - sof, ep, data[1:-2], start)
+            current.record(tick, parts[0][0], ep, b"".join(part[3] for part in parts), parts[0][1])
         except AssertionError as exc:
             raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
 
+    assert not partial, f"The trace ended in a microframe of EP {' '.join(f'{ep:02x}' for ep in partial)}"
     assert not expected and control is None and completed == len(rates), (completed, expected)
-    assert units == (MIXER_LOOP if mixer else []), f"Mixer requests {units}"
+    wanted = MIXER_LOOP if mixer else [(52, channel, channel) for channel in range(channels)] if monitor else []
+    assert units == wanted, f"Mixer requests {units}"
     print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")
     assert ack_gaps, "Missing control IN transactions"
     print(f"Beagle: estimated EP0 host ACK gap {min(ack_gaps):.1f}..{max(ack_gaps):.1f} ns")

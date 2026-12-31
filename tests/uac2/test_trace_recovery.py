@@ -636,3 +636,79 @@ def test_format_check_requires_the_alternate_setting_of_each_stream(tmp_path):
     # With the correct requests, the first fault is the stream without transactions.
     with pytest.raises(AssertionError, match=r"^\(1, 0\)$"):
         check_trace(trace(3, 3), "loopback", [48000], 0.001, formats=[(3, 3)])
+
+
+@spec("S_CHK_HIGH_BANDWIDTH")
+def test_checker_joins_the_transactions_of_a_microframe(tmp_path):
+    """A stream of 32 channels at 96 kHz: 12 frames in two transactions of 832 and 704 bytes."""
+    crc = b"\x00\x00"
+    token = lambda pid, ep=0: bytes([pid, 1 | (ep & 1) << 7, ep >> 1])
+    frame = lambda n: pack("<32I", *((ch << 25) | (n << 8) for ch in range(1, 33)))
+    total, played = 160, 80  # Microframes of capture and of playback in 20 ms
+
+    def trace(name, last_out=0x4b, late=False, first_in=0x4b, mapped=32):
+        rows, time = ["0\t0\t0\t262144\t"], [0]
+
+        def add(*packets):
+            for packet in packets:
+                time[0] += 20
+                rows.append(f"{time[0]}\t0\t0\t0\t{packet.hex()}")
+
+        def sof(tick):
+            time[0] = 1000 + tick * 7500 - 20
+            add(bytes([0xa5, tick // 8 & 0xff, tick // 8 >> 8]))
+
+        def control(setup, data=None):
+            direction_in = bool(setup[0] & 0x80)
+            add(bytes([0x2d, 0, 0]) if setup[1] == 5 else token(0x2d), bytes([0xc3]) + setup + crc, b"\xd2")
+            if data is not None:
+                add(token(0x69 if direction_in else 0xe1), bytes([0x4b]) + data + crc, b"\xd2")
+            status = 0xe1 if direction_in and data is not None else 0x69
+            add(bytes([status, 0, 0]) if setup[1] == 5 else token(status), bytes([0x4b]) + crc, b"\xd2")
+
+        sof(0)
+        control(b"\x00\x05\x01\x00\x00\x00\x00\x00")
+        rate = (96000).to_bytes(4, "little")
+        control(b"\x21\x01\x00\x01\x00\x29\x04\x00", rate)
+        control(b"\xa1\x01\x00\x01\x00\x29\x04\x00", rate)
+        # The capture channel map: each capture channel has its playback channel.
+        for channel in range(mapped):
+            control(bytes([0x21, 1, channel, 0, 0, 52, 2, 0]), bytes([channel, 0]))
+        for interface in (2, 1):
+            control(bytes([1, 11, 1, 0, interface, 0, 0, 0]))
+        for index in range(total):
+            sof(index + 1)
+            if index % 8 == 0:
+                add(token(0x69, 2), bytes([0xc3]) + (786432).to_bytes(4, "little") + crc)
+            if index < played:
+                data = b"".join(frame(index * 12 + i) for i in range(12))
+                add(token(0xe1, 1), bytes([0x0f]) + data[:832] + crc)
+                if late and index == 40:
+                    sof(index + 2)  # The second transaction is in the next microframe.
+                add(token(0xe1, 1), bytes([last_out]) + data[832:] + crc)
+            # The device returns each frame two microframes later, then silence.
+            data = b"".join(frame((index - 2) * 12 + i) if 2 <= index < played + 2 else bytes(128) for i in range(12))
+            add(token(0x69, 1), bytes([first_in]) + data[:832] + crc, token(0x69, 1), bytes([0xc3]) + data[832:] + crc)
+        sof(total + 1)
+        for interface in (1, 2):
+            control(bytes([1, 11, 0, 0, interface, 0, 0, 0]))
+        path = tmp_path / f"{name}.tsv"
+        path.write_text("\n".join(rows) + "\n")
+        return path
+
+    check = lambda path, transactions=2: check_trace(path, "loopback", [96000], 0.02, channels=32,
+                                                     transactions=transactions, monitor=True)
+    check(trace("good"))
+    # The host must set the map of all the channels.
+    with pytest.raises(AssertionError, match="Mixer requests"):
+        check(trace("map", mapped=31))
+    # The reference profile has one transaction of each endpoint in a microframe.
+    with pytest.raises(AssertionError, match="data PIDs 0f, with 1 in a microframe"):
+        check(trace("good"), 1)
+    # Two OUT transactions end with DATA1, and two IN transactions start with it.
+    with pytest.raises(AssertionError, match="EP 01: data PIDs 0f c3"):
+        check(trace("pid", last_out=0xc3))
+    with pytest.raises(AssertionError, match="EP 81: data PIDs 87"):
+        check(trace("three", first_in=0x87))
+    with pytest.raises(AssertionError, match="Microframe 41, EP 01: 1 transactions, and the last is not there"):
+        check(trace("late", late=True))

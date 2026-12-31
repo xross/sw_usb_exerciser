@@ -28,3 +28,11 @@ images:
   mixer:
     variable: XUH_MIXER_DEVICE
     flags: [-DMAX_MIX_COUNT=8]
+  # 32 channels of TDM in each direction at up to 96 kHz, eight mixes, two
+  # transactions in a microframe and an 800 MHz system clock. The codecs of
+  # the board cannot return 32 channels: the host makes the loop in the
+  # mixer of the device. AudioHub stops if it misses the time of an LRCLK edge.
+  channels32:
+    variable: XUH_CHANNELS32_DEVICE
+    target: 2AMi32o32xxxxxx_tdm8_mix8_hibw
+    flags: [-DI2S_LOOPBACK=1, -DUSB_LOOPBACK=0, -D_XUA_ENABLE_I2S_TIMING_CHECK=1]

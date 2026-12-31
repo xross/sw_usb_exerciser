@@ -10,7 +10,7 @@ from pathlib import Path
 from struct import iter_unpack, unpack
 import sys
 from common.archive import archive, revision
-from common.usb import DATA0, DATA1, IN, NAK, OUT, PID, SETUP, SOF, descriptors, microframes, transactions
+from common.usb import DATA0, DATA1, DATA2, IN, MDATA, NAK, OUT, PID, SETUP, SOF, descriptors, microframes, transactions
 from .trace import CAPTURE, CHANNELS, FEEDBACK, FORMATS, PERIOD, PLAYBACK, TAIL, Schedule, check_trace
 
 HERE = Path(__file__).resolve().parent
@@ -24,7 +24,15 @@ BUILDS = {
     "formats": ("XUH_FORMAT_DEVICE_XE", "XUH_FORMAT_DEVICE_REV", "Device firmware, stream formats"),
     # The reference configuration with eight mixes, without the digital return.
     "mixer": ("XUH_MIXER_DEVICE_XE", "XUH_MIXER_DEVICE_REV", "Device firmware, mixer"),
+    # 32 channels of TDM, eight mixes and two transactions in a microframe.
+    "channels32": ("XUH_CHANNELS32_DEVICE_XE", "XUH_CHANNELS32_DEVICE_REV", "Device firmware, 32 channels"),
 }
+# The builds that are not the reference profile: the channels of each
+# direction, the transactions that a data endpoint can have in a microframe
+# and the host application.
+# With monitor, the host sets the capture channel map of the device: the
+# device returns each playback channel from its mixer.
+PROFILES = {"channels32": dict(channels=32, transactions=2, app="app_xuh_uac2_32ch", monitor=True)}
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
 
 
@@ -155,7 +163,8 @@ def index_trace(trace, out, summary, schedule):
             if origin is None:
                 origin = start
             summary["packets"] += len(group)
-            data = bytes.fromhex(group[1][2])[1:-2] if len(group) > 1 and group[1][1] in (DATA0, DATA1) else b""
+            data = (bytes.fromhex(group[1][2])[1:-2]
+                    if len(group) > 1 and group[1][1] in (DATA0, DATA1, DATA2, MDATA) else b"")
             label, text, flag = "SOF", "", ""
             if pid == SOF:
                 tick += 1
@@ -209,7 +218,11 @@ def index_trace(trace, out, summary, schedule):
                     stats["sizes"][len(data)] += 1
                     stats["low"] = min(stats["low"], offset)
                     stats["high"] = max(stats["high"], offset)
-                    if ep in last:
+                    # One more transaction of a high-bandwidth endpoint in this microframe
+                    more = ep != FEEDBACK and ep in last and last[ep][0] == tick
+                    if more:
+                        prev = tick - PERIOD[ep]
+                    elif ep in last:
                         prev, time = last[ep]
                         diff = start - time
                         stats["shortest"] = min(stats["shortest"] or diff, diff)
@@ -222,17 +235,21 @@ def index_trace(trace, out, summary, schedule):
                         flag = f"{'Planned' if planned else 'Unexpected'} gap · {missing} {label}"
                         if len(current["gaps"]) < 256:
                             current["gaps"].append([tick, flag])
-                    last[ep] = tick, start
+                    if not more:
+                        last[ep] = tick, start
                     if ep == CAPTURE and measurement:
                         measurement.observe(tick, data, offset)
                     elif ep == FEEDBACK and measurement and measurement.feedback and len(data) == 4:
                         measurement.poll(tick, int.from_bytes(data, "little"))
-                    if len(group) != 2 or group[1][1] != DATA0:
-                        flag = "Missing or invalid DATA0"
+                    # The strict check has the order of the PIDs of a high-bandwidth endpoint.
+                    high_bandwidth = ep != FEEDBACK and summary.get("transactions", 1) > 1
+                    if len(group) != 2 or group[1][1] not in ((DATA0, DATA1, DATA2, MDATA) if high_bandwidth else (DATA0,)):
+                        flag = "Missing or invalid data packet" if high_bandwidth else "Missing or invalid DATA0"
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)
                     # Interface 1 is playback and interface 2 is capture.
                     subslot = FORMATS.get(alternates.get(2 if ep == CAPTURE else 1), FORMATS[1])[0]
-                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) // (CHANNELS * subslot)} PCM frames"
+                    text = (f"{value:.3f} Hz" if ep == FEEDBACK else
+                            f"{len(data) / (summary.get('channels', CHANNELS) * subslot):g} PCM frames")
                     bucket = (tick - current["start"]) // step
                     if not current["series"] or current["series"][-1][0] != bucket:
                         current["series"].append([bucket, tick, {}])
@@ -266,8 +283,11 @@ def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), sp
     used = [list(dict.fromkeys(FORMATS[pair[i]][0] for pair in formats or [(1, 1)])) for i in (0, 1)]
     subslots = " · ".join(f"{name} {', '.join(f'{size * 8}-bit' for size in sizes)} subslots"
                           for name, sizes in zip(("OUT", "IN"), used))
+    profile = PROFILES.get(build, {})
     return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter, latency=[],
                 seed=seed, skip=skip, split=split, formats=formats, build=build, mixer=mixer,
+                channels=profile.get("channels", CHANNELS), transactions=profile.get("transactions", 1),
+                monitor=profile.get("monitor", False),
                 subslots=subslots if formats else "32-bit subslots",
                 firmware=os.getenv(BUILDS[build][1], "unknown"),
                 revision=os.getenv("XUH_HOST_REV") or (revision() if images else "unknown"),
@@ -288,6 +308,8 @@ def main():
     parser.add_argument("--formats", help="Alternate settings of playback and capture, such as 3:3. "
                         "Give one pair, or one pair for each rate")
     parser.add_argument("--mixer", action="store_true", help="The session used the mixer loop of the device")
+    parser.add_argument("--build", choices=sorted(PROFILES), help="The device build of the session, "
+                        "if it is not the reference profile")
     parser.add_argument("--mode", choices=["loopback", "duplex", "analogue"], default="loopback")
     parser.add_argument("--order")
     parser.add_argument("--skip")
@@ -302,14 +324,16 @@ def main():
         formats *= len(rates)
     rates, formats = rates * a.repeat, formats and formats * a.repeat
     config = configuration(rates, a.seconds, a.mode, a.order, a.jitter, a.seed, a.skip, split=a.split,
-                           formats=formats, build="formats" if formats else "mixer" if a.mixer else None,
+                           formats=formats,
+                           build=a.build or ("formats" if formats else "mixer" if a.mixer else None),
                            mixer=a.mixer)
     if (a.recovery or a.skip or a.jitter or a.prime or a.split) and not a.order:
         parser.error("--order is required for fault injection or jitter")
     plan = Schedule(a.order, a.jitter, a.skip, a.seconds, a.seed, a.recovery, a.prime, a.end, a.split) if a.order else None
     failure = None
     try:
-        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan, formats, a.mixer, config["latency"])
+        check_trace(a.source / "beagle.tsv", a.mode, rates, a.seconds, plan, formats, a.mixer, config["latency"],
+                    config["channels"], config["transactions"], config["monitor"])
         marker = f"PASS: UAC2 {a.mode} {rates[0]} Hz, {len(rates)} streams, {microframes(a.seconds) // 8} ms each"
         assert marker in (a.source / "host.log").read_text(), "Missing host PASS"
     except Exception as exc:

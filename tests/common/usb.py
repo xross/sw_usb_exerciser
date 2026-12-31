@@ -2,7 +2,8 @@
 
 SOF, SETUP, IN, OUT = 0xa5, 0x2d, 0x69, 0xe1
 DATA0, DATA1, ACK, NAK = 0xc3, 0x4b, 0xd2, 0x5a
-PID = {ACK: "ACK", DATA0: "DATA0", DATA1: "DATA1", SOF: "SOF", NAK: "NAK",
+DATA2, MDATA = 0x87, 0x0f  # Only in the microframes of a high-bandwidth endpoint
+PID = {ACK: "ACK", DATA0: "DATA0", DATA1: "DATA1", DATA2: "DATA2", MDATA: "MDATA", SOF: "SOF", NAK: "NAK",
        SETUP: "SETUP", IN: "IN", OUT: "OUT", 0x1e: "STALL"}
 
 

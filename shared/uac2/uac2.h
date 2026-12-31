@@ -3,19 +3,24 @@
 
 #include "xuh_host.h"
 
-/* XK-AUDIO-316-MC, 2AMi8o8xxxxxx: eight channels of Type I PCM. Each
- * alternate setting has its own subslot size of two, three or four bytes. */
+/* XK-AUDIO-316-MC: UAC2_CHANNELS channels of Type I PCM in each direction,
+ * eight for 2AMi8o8xxxxxx. Each alternate setting has its own subslot size
+ * of two, three or four bytes. */
+#ifndef UAC2_CHANNELS
+#define UAC2_CHANNELS 8
+#endif
 enum {
-    CHANNELS = 8, MAX_ALTERNATES = 3,
+    CHANNELS = UAC2_CHANNELS, MAX_ALTERNATES = 3,
     MICROFRAMES = 8000, MAX_FRAMES = 192000 / MICROFRAMES + 1,
     FB_INTERVAL = 4, FB_PERIOD = 1 << (FB_INTERVAL - 1)
 };
 
 /* One alternate setting. An alternate that the device does not have, or
- * that is not eight channels of PCM, has a subslot of zero. */
+ * that is not CHANNELS channels of PCM, has a subslot of zero. */
 typedef struct {
     unsigned subslot, bits; /* Bytes for each sample, and bits that it uses */
-    unsigned capacity;      /* wMaxPacketSize */
+    unsigned packet;        /* wMaxPacketSize */
+    unsigned capacity;      /* Bytes in a microframe: all the transactions of the endpoint */
 } Format;
 
 enum { OUT_STREAM, IN_STREAM };
@@ -44,6 +49,9 @@ XUH_Status audio_clock(Audio *audio, XUH_Host *host, unsigned rate);
 /* Set the mixer of the device: the first analogue output has only the
  * first analogue input, through mix 1. The other channels do not change. */
 XUH_Status audio_mixer_loop(const Audio *audio, XUH_Host *host);
+/* Set the capture channel map of the device: each capture channel has the
+ * playback channel of the same number, from the mixer of the device. */
+XUH_Status audio_monitor_playback(const Audio *audio, XUH_Host *host);
 XUH_Status audio_start(Audio *audio, XUH_Host *host, unsigned rate, unsigned interfaces);
 XUH_Status audio_stop(const Audio *audio, XUH_Host *host, unsigned interfaces);
 
