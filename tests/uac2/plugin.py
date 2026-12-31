@@ -19,9 +19,16 @@ def pytest_addoption(parser):
                      help="Run only this sample rate, not those in the test plan. Repeat for more.")
     parser.addoption("--latency-tolerance-frames", type=float, metavar="FRAMES",
                      help="Also check round-trip delay after each IN and OUT gap against this tolerance.")
+    parser.addoption("--random-sessions", type=int, default=0, metavar="N",
+                     help="Also run N sessions with random builds, rates, formats, schedules and omissions.")
+    parser.addoption("--random-seed", type=int, default=1, metavar="SEED",
+                     help="Seed of the first random session. Session K uses SEED + K.")
 
 
 def pytest_generate_tests(metafunc):
+    if "random_seed" in metafunc.fixturenames:
+        first, count = metafunc.config.getoption("random_seed"), metafunc.config.getoption("random_sessions")
+        metafunc.parametrize("random_seed", range(first, first + max(count, 1)))
     if "rate" not in metafunc.fixturenames:
         return
     from testplan.pytest_plugin import spec_values  # After pytest loads the plugin.
@@ -36,6 +43,10 @@ def pytest_collection_modifyitems(config, items):
     # A test specification named by pytest.param() is known only after parametrisation.
     deselect_outside_testplan(config, items, ignore={"rate"} if config.getoption("rate") else ())
     tolerance = config.getoption("latency_tolerance_frames")
+    if not config.getoption("random_sessions"):
+        optional = [item for item in items if "random_seed" in item.fixturenames]
+        config.hook.pytest_deselected(items=optional)
+        items[:] = [item for item in items if item not in optional]
     if tolerance is None:
         optional = [item for item in items if "latency_limit" in item.fixturenames]
         config.hook.pytest_deselected(items=optional)
@@ -99,6 +110,15 @@ def uac2_odd(tmp_path):
         build = {1: "mono", 3: "three"}[channels]
         session(tmp_path, "loopback", build, f"device build with {channels} channels")(
             rates, seconds, channels=channels, **schedule)
+
+    return run
+
+
+@pytest.fixture
+def uac2_build(tmp_path):
+    """Run one loopback session with the named device build."""
+    def run(build, channels, rates, seconds=2, **schedule):
+        session(tmp_path, "loopback", build, f"device build {build}")(rates, seconds, channels=channels, **schedule)
 
     return run
 

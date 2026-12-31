@@ -1035,6 +1035,25 @@ Optional latency tests
    one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
    This test is thus expected to fail with the current ``lib_xua``.
 
+Optional random sessions
+========================
+
+.. test-spec:: Sessions with random parameters
+   :id: S_RANDOM_SESSION
+   :status: optional
+   :tags: streaming, restart, recovery, timing, format
+
+   Use ``--random-sessions N`` to run N sessions, and ``--random-seed`` to
+   select the seed of the first one. A session takes these from its seed:
+   the device build, one to six streams with their sample rates and stream
+   formats, the stream length, the token schedule, and one omission, two
+   omissions or independent interfaces.
+
+   Pass criteria: those of the specifications that have the same streams.
+
+   These sessions are for extended runs. A PR run must not use them. Make a
+   directed test for each failure.
+
 Test bench qualification
 ========================
 
