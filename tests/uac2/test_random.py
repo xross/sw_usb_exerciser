@@ -60,6 +60,10 @@ def plan(seed):
         schedule.update(skip="+".join(gap(endpoint) for endpoint in endpoints), recovery=1)
         if schedule.get("prime"):
             schedule["prime"] = 80
+    if schedule.get("order") and "formats" in schedule:
+        # With a token schedule at 176.4 kHz or 192 kHz, the host has time only for
+        # the default format. With other formats it can send a transaction late.
+        schedule["formats"] = [(1, 1) if rate >= 176400 else pair for rate, pair in zip(chosen, schedule["formats"])]
     return build, channels, chosen, seconds, schedule
 
 
