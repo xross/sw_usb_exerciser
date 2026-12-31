@@ -1,0 +1,22 @@
+# Revisions refer to local sibling repositories. The command line can
+# select any other commit, tag or branch available in those repositories.
+sources:
+  sw_usb_audio: f5bd9dbc1cb200a5ee9c37bf2a8d06204dbb109d
+  lib_xua: HEAD
+host_options: []
+device_app: sw_usb_audio/app_usb_aud_xk_316_mc
+target: 2AMi8o8xxxxxx
+images:
+  # The configuration 2AMi8o8mxxxxx: MIDI through the serial port.
+  serial:
+    variable: XUH_MIDI_DEVICE
+    flags: [-DMIDI=1]
+  # The MIDI task returns each event from the host to the host. The serial
+  # port is not used, thus the bench needs no MIDI cable.
+  loop:
+    variable: XUH_MIDI_LOOP_DEVICE
+    flags: [-DMIDI=1, -DMIDI_LOOPBACK=1]
+  # The same at full speed, where a bulk packet has 64 bytes at most.
+  loop_fs:
+    variable: XUH_MIDI_LOOP_FS_DEVICE
+    flags: [-DMIDI=1, -DMIDI_LOOPBACK=1, -DXUA_USB_BUS_SPEED=1]
