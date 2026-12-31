@@ -92,6 +92,17 @@ def uac2_stereo(tmp_path):
     return lambda rates, seconds=2, **schedule: run(rates, seconds, channels=2, **schedule)
 
 
+@pytest.fixture
+def uac2_odd(tmp_path):
+    """Run one loopback session with a device build that has one channel or three channels."""
+    def run(channels, rates, seconds=2, **schedule):
+        build = {1: "mono", 3: "three"}[channels]
+        session(tmp_path, "loopback", build, f"device build with {channels} channels")(
+            rates, seconds, channels=channels, **schedule)
+
+    return run
+
+
 def pytest_sessionfinish(session):
     # The test report includes this file next to the JUnit results.
     xml = session.config.getoption("xmlpath")
