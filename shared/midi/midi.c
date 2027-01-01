@@ -19,9 +19,8 @@
  * MS is the time to wait for the handshake of the device, 20 ms if it is
  * not given. lib_xuh cannot stop a transfer: a packet that the device
  * continues to answer with NAK stays active, and a later step of the same
- * direction waits for it first. The host sends such a packet again without
- * a delay, which is 400000 transactions in each second at high speed. Keep
- * the times short, or the analyser gets more packets than it can store.
+ * direction waits for it first. The host sends such a packet again one time
+ * in each microframe.
  */
 #include <stdint.h>
 #include <stdio.h>

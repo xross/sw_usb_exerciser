@@ -338,3 +338,55 @@ def test_odd_gaps(uac2_odd, channels, odd_rate, skip):
 @spec("S_ODD_TIMING")
 def test_odd_timing_profile(uac2_odd, channels, profile, prime):
     uac2_odd(channels, [192000], seconds=1, order=profile, prime=prime)
+
+
+# MIDI traffic in the two directions while the audio streams run. The device
+# build has MIDI through its serial port, and two MIDI cables connect the
+# boards. The host sends each MIDI OUT packet and each first MIDI IN token at
+# a position in the microframe that changes with each packet.
+@spec("S_MIDI_LOOPBACK")
+def test_midi_loopback(uac2_midi, rate):
+    uac2_midi([rate])
+
+
+@pytest.mark.parametrize("profile, prime", [
+    pytest.param("extreme", 0, id="extreme"),
+    pytest.param("move-in", 0, id="move-in"),
+    pytest.param("move-out", 0, id="move-out"),
+    pytest.param("move-fb", 0, id="move-fb"),
+    pytest.param("random", 80, id="random"),
+    pytest.param("sweep", 80, id="sweep"),
+])
+@spec("S_MIDI_TIMING")
+def test_midi_timing_profile(uac2_midi, rate, profile, prime):
+    uac2_midi([rate], seconds=1, order=profile, prime=prime)
+
+
+@spec("S_MIDI_RESTART")
+def test_midi_restart(uac2_midi):
+    uac2_midi([44100, 44100, 48000, 48000, 88200, 96000, 176400, 192000, 44100])
+
+
+@pytest.mark.parametrize("skip", [
+    pytest.param("IN:4000:64", id="in-gap"),
+    pytest.param("OUT:4000:64", id="out-gap"),
+    pytest.param("IN:4000:64+OUT:4024:16", id="both-gaps"),
+])
+@spec("S_MIDI_GAPS")
+def test_midi_gaps(uac2_midi, rate, skip):
+    uac2_midi([rate], seconds=1, order=FIXED, skip=skip, recovery=1)
+
+
+@pytest.mark.parametrize("split", [
+    pytest.param("IN:0-8000,OUT:800-7200", id="capture-first"),
+    pytest.param("OUT:0-7200,IN:800-8000", id="playback-first"),
+    pytest.param("IN:0-6000,OUT:2000-8000", id="capture-then-playback"),
+])
+@spec("S_MIDI_SPLIT")
+def test_midi_independent_interfaces(uac2_midi, rate, split):
+    uac2_midi([rate, rate], seconds=1, order=FIXED, split=split)
+
+
+@spec("S_MIDI_VOLUME")
+def test_midi_volume_requests(uac2_midi, rate):
+    uac2_midi([rate], seconds=2, order=FIXED, controls=CONTROLS["volume-and-mute"])

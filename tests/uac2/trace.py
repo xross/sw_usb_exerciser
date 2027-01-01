@@ -4,6 +4,7 @@ from collections import Counter
 from struct import iter_unpack
 
 from common.usb import ACK, DATA0, DATA1, IN, NAK, OUT, SETUP, SOF, ack_gap_ns, microframes, packets
+from .midi import MIDI_IN, MIDI_OUT
 from .latency import Latency
 
 PLAYBACK, CAPTURE, FEEDBACK = 0x01, 0x81, 0x82
@@ -665,10 +666,13 @@ class AudioStream:
 
 
 def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None,
-                channels=CHANNELS, controls=None):
+                channels=CHANNELS, controls=None, midi=None):
     """``formats`` has the alternate settings of playback and capture for each stream.
 
     ``controls`` has the feature unit requests that the host sends in each stream.
+
+    ``midi`` is a ``midi.MidiTraffic`` for a device with MIDI endpoints. It
+    checks the MIDI transactions between the audio transactions.
 
     With ``mixer`` the host sets the clock and the mixer loop before the first stream.
     """
@@ -704,6 +708,7 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
     current = None
     control = None
     completed = 0
+    previous = None  # The transaction before this one in its microframe.
     for start, token in stream:
         assert len(token) == 3, f"Unexpected packet at tick {start}: {token[:8].hex()}"
         pid, fields = token[0], int.from_bytes(token[1:], "little")
@@ -715,11 +720,25 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
                 assert 7490 <= start - sof <= 7510, (tick, start - sof)
                 intervals[start - sof] += 1
             sof = start
+            previous = "SOF"
             continue
         assert pid in (IN, OUT, SETUP) and sof is not None, f"Invalid token at tick {start}"
         ep = (fields >> 7) & 15
         data_start, data = following(start, "data or response")
+        if midi is not None and (pid, ep) in ((OUT, MIDI_OUT), (IN, MIDI_IN)):
+            direction = "OUT" if pid == OUT else "IN"
+            try:
+                if pid == IN and data == bytes([NAK]):
+                    midi.naks["IN"] += 1
+                else:
+                    _, handshake = following(start, "handshake")
+                    (midi.out if pid == OUT else midi.into)(data, handshake, start - sof, previous, current is not None)
+            except AssertionError as exc:
+                raise AssertionError(f"Microframe {tick}: {exc}") from exc
+            previous = f"MIDI {direction}"
+            continue
         if ep == 0:
+            previous = "control"
             if pid == IN and data == bytes([NAK]):
                 naks += 1
                 continue
@@ -788,8 +807,11 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
             current.record(tick, start - sof, ep, data[1:-2], start)
         except AssertionError as exc:
             raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
+        previous = {PLAYBACK: "audio OUT", CAPTURE: "audio IN", FEEDBACK: "feedback"}[ep]
 
     assert not expected and control is None and completed == len(rates), (completed, expected)
+    if midi is not None:
+        midi.finish()
     requests = [c.request() for c in controls or []] * len(rates)
     assert units == (MIXER_LOOP if mixer else requests), f"Requests to units {units}"
     print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")
