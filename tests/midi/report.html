@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>USB MIDI session @DATE@</title>
+<style>
+body { font: 16px system-ui; margin: 3%; }
+pre { background: #eff5fa; padding: 12px; overflow-x: auto; }
+td, th { padding: 3px 12px; text-align: left; font: 13px ui-monospace, monospace; }
+tr:nth-child(odd) { background: #eff5fa; }
+.FAIL { color: #b00020; }
+.PASS { color: #1b7f3b; }
+</style>
+<h1>USB MIDI session <span class="@RESULT@">@RESULT@</span></h1>
+<p>@DATE@</p>
+<p id="config"></p>
+<p id="error" class="FAIL"></p>
+<h2>Host</h2>
+<pre>@HOST@</pre>
+<h2>Transactions of the MIDI endpoints</h2>
+<table id="bus"><tr><th>Time (ns)</th><th>Token</th><th>Bytes</th><th>PID</th><th>Handshake</th><th>Data</th></tr></table>
+<script>
+const data = @DATA@;
+document.getElementById("config").textContent =
+    `Device build ${data.build} · ${data.firmware} · host ${data.revision} · steps: ${(data.steps || []).join(" ")}`;
+document.getElementById("error").textContent = data.error || "";
+const table = document.getElementById("bus");
+for (const [time, direction, bytes, pid, handshake] of data.bus || []) {
+    const row = table.insertRow();
+    for (const text of [time, direction, bytes === null ? "" : bytes.length / 2, pid || "", handshake || "",
+                        bytes === null ? "" : bytes.slice(0, 96) + (bytes.length > 96 ? "…" : "")])
+        row.insertCell().textContent = text;
+}
+</script>

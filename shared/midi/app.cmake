@@ -1,0 +1,6 @@
+set(APP_DEPENDENT_MODULES "https://github.com/xross/lib_xuh(d33c1368e484d4208a749a15aa207efdf21f5157)")
+set(APP_INCLUDES src ../shared/midi)
+set(APP_C_SRCS ../shared/midi/midi.c)
+set(XMOS_SANDBOX_DIR ${CMAKE_CURRENT_LIST_DIR}/../../..)
+include(${CMAKE_CURRENT_LIST_DIR}/../../deps.cmake)
+set(APP_COMPILER_FLAGS -O3 -g -report -mno-dual-issue -fxscope -Wall -Wextra)

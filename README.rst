@@ -58,6 +58,29 @@ For a short check, run one digital loopback session at 48 kHz::
 Open the **Run report** path or URL printed at the end.
 Select a hardware test to inspect its capture.
 
+The MIDI suite
+==============
+
+``--suite midi`` uses the same bench. ``app_xuh_midi`` does a list of steps
+on the two bulk endpoints of the MIDIStreaming interface: OUT packets with
+given bytes, IN packets, control requests, and a sequence of events that
+the device must return. The host makes no verdict. Each test compares the
+results of the host and the bulk transactions in the Beagle capture with
+the behaviour that it expects.
+
+The suite builds three device images. ``serial`` is the configuration with
+MIDI through the serial port. ``loop`` returns each event to the host in
+the MIDI task (``MIDI_LOOPBACK``), so the bench needs no MIDI cable.
+``loop_fs`` is the same at full speed::
+
+    python scripts/regression.py --bench lab --suite midi --lib-xua origin/develop
+
+For an investigation, ``--midi-steps`` runs a list of steps and prints the
+results::
+
+    python scripts/regression.py --bench lab --suite midi -- -s -k test_probe \
+        --midi-build loop --midi-steps "out:09903c40 drain out: out:09903d40 drain"
+
 Documentation
 *************
 

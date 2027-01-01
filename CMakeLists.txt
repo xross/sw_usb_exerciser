@@ -4,3 +4,4 @@ project(sw_usb_exerciser)
 
 add_subdirectory(app_xuh_uac2)
 add_subdirectory(app_xuh_uac2_analogue)
+add_subdirectory(app_xuh_midi)
