@@ -611,6 +611,60 @@ number of channels, thus these tests do not send or receive such a packet.
 
    Pass criteria: those of the specification of each stream.
 
+Odd channel count tests
+=======================
+
+These tests use two more device builds, with one channel and with three
+channels in each direction. They have the rates and the alternate settings
+of the two-channel build. A packet can have an odd number of samples. Its
+length is then not a whole number of words in the 16-bit and the packed
+24-bit formats.
+
+.. test-spec:: Loopback with one channel and with three channels
+   :id: S_ODD
+   :status: implemented
+   :tags: streaming, format
+   :specifies: R_STEREO, R_FORMAT
+
+   One stream of 1 s at 16, 44.1, 48, 96 and 192 kHz, for each pair of
+   alternate settings of :need:`S_STEREO` and with 16-bit samples in one
+   direction only.
+
+   Pass criteria: the common criteria, with the channel count of the build.
+
+.. test-spec:: Change of stream format with an odd channel count
+   :id: S_ODD_RESTART
+   :status: implemented
+   :tags: restart, format
+   :specifies: R_STEREO, R_FORMAT, R_RESTART
+
+   The eight streams of :need:`S_FORMAT_CHANGE` at 44.1 kHz.
+
+   Pass criteria: as :need:`S_FORMAT_CHANGE`.
+
+.. test-spec:: Token positions with an odd channel count
+   :id: S_ODD_TIMING
+   :status: implemented
+   :tags: timing
+   :specifies: R_STEREO, R_TIMING
+
+   One stream of 1 s at 192 kHz with each of the schedules of
+   :need:`S_EXTREME`, :need:`S_RANDOM` and :need:`S_POSITION`, and with OUT
+   as the endpoint that moves in :need:`S_MOVE`.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Missed IN and OUT transactions with an odd channel count
+   :id: S_ODD_GAPS
+   :status: implemented
+   :tags: recovery
+   :specifies: R_STEREO, R_IN_GAP, R_OUT_GAP
+
+   The streams of :need:`S_IN_GAP`, :need:`S_OUT_GAP`, :need:`S_IN_SWEEP`
+   and :need:`S_OUT_SWEEP` at 44.1, 48 and 192 kHz.
+
+   Pass criteria: those of the specification of each stream.
+
 Control request tests
 =====================
 

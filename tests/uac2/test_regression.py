@@ -281,3 +281,60 @@ def test_volume_requests(uac2, rate, requests):
 @spec("S_STEREO_VOLUME")
 def test_stereo_volume_requests(uac2_stereo, stereo_rate, requests):
     uac2_stereo([stereo_rate], seconds=2, order=FIXED, controls=requests)
+
+
+# The device builds with one channel and with three channels. With an odd
+# channel count a packet can have an odd number of samples: its length is
+# then not a whole number of words in the 16-bit and packed 24-bit formats.
+ODD_RATES = [16000, 44100, 48000, 96000, 192000]
+odd = lambda test: pytest.mark.parametrize("channels", [1, 3])(pytest.mark.parametrize("odd_rate", ODD_RATES)(test))
+
+
+@pytest.mark.parametrize("alternates", [
+    pytest.param((1, 1), id="24-bit"),
+    pytest.param((3, 3), id="packed-24-bit"),
+    pytest.param((2, 2), id="16-bit"),
+    pytest.param((3, 1), id="packed-playback"),
+    pytest.param((1, 3), id="packed-capture"),
+    pytest.param((2, 1), id="16-bit-playback"),
+    pytest.param((1, 2), id="16-bit-capture"),
+])
+@odd
+@spec("S_ODD")
+def test_odd_loopback(uac2_odd, channels, odd_rate, alternates):
+    uac2_odd(channels, [odd_rate], seconds=1, formats=alternates)
+
+
+@pytest.mark.parametrize("channels", [1, 3])
+@spec("S_ODD_RESTART")
+def test_odd_format_change(uac2_odd, channels):
+    # Each stream has a different format from the stream before it, at 44.1 kHz: packets of five and six frames.
+    sequence = [(1, 1), (3, 3), (2, 2), (3, 1), (1, 3), (2, 3), (3, 2), (1, 1)]
+    uac2_odd(channels, [44100] * len(sequence), seconds=0.25, formats=sequence)
+
+
+@pytest.mark.parametrize("skip", [
+    pytest.param("IN:4000:64", id="in-gap"),
+    pytest.param("OUT:4000:64", id="out-gap"),
+    pytest.param("IN:sweep", id="in-sweep"),
+    pytest.param("OUT:sweep", id="out-sweep"),
+])
+@pytest.mark.parametrize("channels", [1, 3])
+@pytest.mark.parametrize("odd_rate", [44100, 48000, 192000])
+@spec("S_ODD_GAPS")
+def test_odd_gaps(uac2_odd, channels, odd_rate, skip):
+    uac2_odd(channels, [odd_rate], seconds=5 if "sweep" in skip else 1, order=FIXED, skip=skip, recovery=1)
+
+
+# The host moves bytes for these channel counts. At 192 kHz it must still
+# send each transaction in its microframe.
+@pytest.mark.parametrize("profile, prime", [
+    pytest.param("extreme", 0, id="extreme"),
+    pytest.param("move-out", 0, id="move-out"),
+    pytest.param("random", 80, id="random"),
+    pytest.param("sweep", 80, id="sweep"),
+])
+@pytest.mark.parametrize("channels", [1, 3])
+@spec("S_ODD_TIMING")
+def test_odd_timing_profile(uac2_odd, channels, profile, prime):
+    uac2_odd(channels, [192000], seconds=1, order=profile, prime=prime)

@@ -26,6 +26,9 @@ BUILDS = {
     "mixer": ("XUH_MIXER_DEVICE_XE", "XUH_MIXER_DEVICE_REV", "Device firmware, mixer"),
     # Two channels, 16 kHz to 192 kHz, with three alternate settings of each streaming interface.
     "stereo": ("XUH_STEREO_DEVICE_XE", "XUH_STEREO_DEVICE_REV", "Device firmware, two channels"),
+    # The same with one channel and with three channels.
+    "mono": ("XUH_MONO_DEVICE_XE", "XUH_MONO_DEVICE_REV", "Device firmware, one channel"),
+    "three": ("XUH_THREE_DEVICE_XE", "XUH_THREE_DEVICE_REV", "Device firmware, three channels"),
 }
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
 
