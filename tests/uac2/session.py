@@ -19,7 +19,7 @@ history = []
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
         recovery=0, prime=0, keep_trace=True, repeat=1, end=0, split=None, formats=None, build=None,
-        mixer=False, latency_limit=None, channels=8):
+        mixer=False, latency_limit=None, channels=8, controls=None):
     """The caller reserves both adapters and supplies the two images.
 
     The host runs the list of rates ``repeat`` times in one enumeration.
@@ -27,6 +27,8 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     pair for all streams, or one pair for each rate. With ``mixer`` the host
     sets the mixer loop of the device and measures it across the streams.
     ``channels`` is the channel count of the device build, in each direction.
+    ``controls`` is a list of ``trace.Control``: volume and mute requests that
+    the host sends in the stream, in the order of their microframes.
     """
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000}
@@ -53,7 +55,10 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     build = build or ("analogue" if mode == "analogue" else "reference")
     device_xe = Path(os.environ[BUILDS[build][0]])
     marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
-    arguments = [ms, repeat, *(["mixer"] if mixer else []), *args, *base]
+    assert not controls or (schedule and mode == "loopback" and len(rates) == 1 and not formats), (
+        "Control requests require a schedule and one loopback stream in the default format")
+    assert not controls or [c.at for c in controls] == sorted(c.at for c in controls)
+    arguments = [ms, repeat, *(["mixer"] if mixer else []), *args, *base, *(c.argument() for c in controls or [])]
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
     config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split,
@@ -63,7 +68,7 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     try:
         run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
                  lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"],
-                                          channels))
+                                          channels, controls))
         if latency_limit is not None:
             config["latencyLimit"] = latency_limit
             assert len(config["latency"]) == 1

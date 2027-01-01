@@ -125,6 +125,18 @@ Streaming
    :need:`R_TIMING`, :need:`R_IN_GAP` and :need:`R_OUT_GAP` at 16, 32, 44.1,
    48, 96 and 192 kHz, in each alternate setting of :need:`R_FORMAT`.
 
+.. req:: Volume and mute requests in a stream
+   :id: R_VOLUME
+   :status: supported
+   :tags: streaming, control
+
+   When the host sets the volume or the mute control of a feature unit while
+   the device streams, each channel shall get its new gain not later than
+   10 ms after the request, and shall not go back to the gain before it. The
+   gain of a sample shall be that of its volume, within 0.2 % or one step
+   of a 24-bit sample. The device shall not lose or repeat a frame, and
+   shall report the value of each control that the host set.
+
 Service timing
 ==============
 
@@ -598,6 +610,47 @@ number of channels, thus these tests do not send or receive such a packet.
    :need:`S_IN_SWEEP` and :need:`S_OUT_SWEEP`.
 
    Pass criteria: those of the specification of each stream.
+
+Control request tests
+=====================
+
+.. test-spec:: Volume and mute requests in a stream
+   :id: S_VOLUME
+   :status: implemented
+   :tags: streaming, control
+   :specifies: R_VOLUME
+   :rate: 48000, 192000
+
+   One stream of 2 s with fixed token positions. From microframe 2000 the
+   host sends one SET CUR request each 125 ms to the feature unit of
+   playback (unit 10) or of capture (unit 11). There is one test case for
+   each of these sequences:
+
+   * volume and mute of one channel and of the master channel, for playback
+     and for capture;
+   * the master volume of playback at -1, -2, -3, -6, -12, -18, -24, -36,
+     -48, -60, -30 and 0 dB;
+   * the master volume of capture at the same values.
+
+   After the stream the host reads each control.
+
+   Pass criteria: the transaction criteria of the common criteria. The
+   trace checker multiplies each sample of the test signal by the gain of
+   playback and of capture for its channel. Each returned sample has the
+   gain before the last request or after it, for not more than 10 ms after
+   the request, and then only the gain after it. Each control has the last
+   value that the host set. The host does not check the samples.
+
+.. test-spec:: Two-channel volume and mute requests in a stream
+   :id: S_STEREO_VOLUME
+   :status: implemented
+   :tags: streaming, control
+   :specifies: R_VOLUME, R_STEREO
+
+   As :need:`S_VOLUME`, with the two-channel device build at 16 kHz and
+   48 kHz.
+
+   Pass criteria: as :need:`S_VOLUME`.
 
 Service timing tests
 ====================

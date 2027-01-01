@@ -49,6 +49,113 @@ class Signal:
         return (sample >> self.shift) & self.mask
 
 
+FEATURE_UNITS = {"OUT": 10, "IN": 11}  # Volume and mute of playback and of capture.
+MUTE, VOLUME = 1, 2                     # Control selectors of a feature unit.
+
+
+class Control:
+    """One SET CUR request to a feature unit in a stream.
+
+    ``at`` is the stream microframe. ``channel`` 0 is the master channel.
+    ``value`` is the volume in dB (None for minus infinity), or the mute state.
+    """
+
+    def __init__(self, at, direction, channel, kind, value):
+        assert kind in ("volume", "mute") and direction in FEATURE_UNITS and at % 8 == 0
+        self.at, self.unit, self.channel = at, FEATURE_UNITS[direction], channel
+        self.selector = VOLUME if kind == "volume" else MUTE
+        if kind == "mute":
+            self.raw = int(bool(value))
+        else:
+            self.raw = 0x8000 if value is None else round(value * 256) & 0xffff
+            assert value is None or -127 <= value <= 0
+
+    def argument(self):
+        return f"set={self.at}:{self.unit}:{self.selector}:{self.channel}:{self.raw}"
+
+    def request(self):
+        """As the trace has it: unit, wValue and the value."""
+        return self.unit, self.selector << 8 | self.channel, self.raw
+
+
+class Gains:
+    """The gain of each channel from the requests that the device received.
+
+    A sample that goes from USB OUT to USB IN has the playback gain and the
+    capture gain. After a request, the device can use the gain before it for
+    WINDOW microframes. A channel that has the new gain must not go back.
+    """
+
+    WINDOW = 80
+    RELATIVE, ABSOLUTE = 0.002, 256  # Tolerance of a sample: 0.2 %, or one step of a 24-bit sample.
+
+    def __init__(self, channels):
+        self.channels = channels
+        # Volume in 1/256 dB and mute of the master channel and of each channel.
+        self.volume = {unit: [0] * (channels + 1) for unit in FEATURE_UNITS.values()}
+        self.mute = {unit: [0] * (channels + 1) for unit in FEATURE_UNITS.values()}
+        self.now = self.before = [1.0] * channels
+        self.changed = None
+        self.pending = set()   # Channels that do not yet have the gain of the last request.
+        self.log = []          # For each request: its tick, and the tick at which each channel changed.
+        self.worst = 0.0
+
+    def gains(self):
+        def one(unit, channel):
+            if self.mute[unit][0] or self.mute[unit][channel]:
+                return 0.0
+            parts = [self.volume[unit][0], self.volume[unit][channel]]
+            if 0x8000 in parts:
+                return 0.0
+            return 10 ** (sum(v - 65536 if v & 0x8000 else v for v in parts) / 256 / 20)
+        return [one(10, ch) * one(11, ch) for ch in range(1, self.channels + 1)]
+
+    def request(self, tick, unit, value, data):
+        selector, channel = value >> 8, value & 255
+        assert unit in self.volume and selector in (MUTE, VOLUME) and channel <= self.channels, (unit, value)
+        assert not self.pending, f"Channels {sorted(self.pending)} did not get the gain of the request before {tick}"
+        (self.volume if selector == VOLUME else self.mute)[unit][channel] = data
+        self.before, self.now, self.changed = self.now, self.gains(), tick
+        # Only a change that is more than the tolerance of the smallest sample can be seen.
+        visible = 4 * self.ABSOLUTE / (1 << 25)
+        self.pending = {ch for ch in range(self.channels) if abs(self.before[ch] - self.now[ch]) > visible}
+        self.log.append([tick, {}])
+
+    def check(self, tick, channel, unscaled, sample):
+        """``channel`` from 0. Give None, or the text of the error."""
+        def near(gain):
+            expected = unscaled * gain
+            error = abs(sample - expected)
+            return error <= max(self.RELATIVE * expected, self.ABSOLUTE), error
+
+        new, error = near(self.now[channel])
+        if channel in self.pending:
+            old, _ = near(self.before[channel])
+            if new and not old:
+                self.pending.discard(channel)
+                self.log[-1][1][channel] = tick
+            elif old and tick - self.changed <= self.WINDOW:
+                return None
+            elif not new:
+                return (f"gain {sample / unscaled:.5f}, expected {self.before[channel]:.5f} before the request "
+                        f"at {self.changed} or {self.now[channel]:.5f} after it")
+            else:
+                return None
+        if not new:
+            return f"gain {sample / unscaled:.5f}, expected {self.now[channel]:.5f}"
+        self.worst = max(self.worst, error)
+        return None
+
+    def finish(self):
+        assert not self.pending, f"Channels {sorted(self.pending)} did not get the gain of the last request"
+        delays = [tick - at for at, seen in self.log for tick in seen.values()]
+        spread = [max(seen.values()) - min(seen.values()) for _, seen in self.log if seen]
+        if delays:
+            print(f"Beagle: {len(self.log)} control requests, new gain in capture after {min(delays)}..{max(delays)} "
+                  f"microframes, channels of one request up to {max(spread)} microframes apart, "
+                  f"largest sample error {self.worst:.0f}")
+
+
 class Schedule:
     """Token offsets in microseconds. Each omission uses a stream-relative tick.
 
@@ -362,9 +469,11 @@ class AudioStream:
     """Keep only counters and extrema, even for a long trace."""
 
     def __init__(self, rate, loopback, schedule=None, seconds=None, analogue=False, alternates=DEFAULT,
-                 channels=CHANNELS):
+                 channels=CHANNELS, controls=None):
         self.rate = rate
         self.channels = channels
+        # With control requests in the stream, the samples have the gain of their channel.
+        self.gains = Gains(channels) if controls else None
         self.subslot = {PLAYBACK: FORMATS[alternates[0]][0], CAPTURE: FORMATS[alternates[1]][0]}
         self.signal = Signal(min(FORMATS[alt][1] for alt in alternates))
         # The tones that the host plays on its analogue outputs, as the device captures them.
@@ -502,6 +611,11 @@ class AudioStream:
                     assert frame < self.frames[PLAYBACK], (tick, "IN ahead of OUT")
                 for channel, sample in enumerate(samples, 1):
                     expected = signal.sample(channel, frame)
+                    if self.gains and ep == CAPTURE:
+                        error = self.gains.check(tick - self.start, channel - 1, expected, sample)
+                        assert not error, (
+                            f"{self.rate} Hz microframe {tick}, EP {ep:02x} frame {index} channel {channel}: {error}")
+                        continue
                     assert sample == expected, (
                         f"{self.rate} Hz microframe {tick}, EP {ep:02x} frame {index} "
                         f"channel {channel}: expected {expected:08x}, got {sample:08x}")
@@ -531,6 +645,8 @@ class AudioStream:
             print(f"Beagle: captured tone in {self.tone.blocks} blocks of 10 ms, crossings "
                   f"{self.tone.least[0]}..{self.tone.most[0]} and {self.tone.least[1]}..{self.tone.most[1]}")
         if self.loopback:
+            if self.gains:
+                self.gains.finish()
             if self.retention:
                 self.retention.finish(self.schedule.gaps)
             assert self.silence <= self.silence_limit and self.silence < self.frames[CAPTURE]
@@ -549,8 +665,10 @@ class AudioStream:
 
 
 def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=False, latency=None,
-                channels=CHANNELS):
+                channels=CHANNELS, controls=None):
     """``formats`` has the alternate settings of playback and capture for each stream.
+
+    ``controls`` has the feature unit requests that the host sends in each stream.
 
     With ``mixer`` the host sets the clock and the mixer loop before the first stream.
     """
@@ -630,6 +748,9 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
             elif unit is not None:
                 assert pid == OUT, start
                 units.append((*unit, int.from_bytes(data[1:-2], "little")))
+                if controls:
+                    assert current is not None and current.start is not None, f"Control request outside a stream at {tick}"
+                    current.gains.request(tick - current.start, *units[-1])
                 unit = None
             elif control is not None:
                 request, value = control
@@ -645,7 +766,7 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
                         active.add(control[0])
                         if current is None:
                             current = AudioStream(rates[completed], mode == "loopback", schedule, seconds,
-                                                  mode == "analogue", formats[completed], channels)
+                                                  mode == "analogue", formats[completed], channels, controls)
                             if current.loopback and latency is not None:
                                 current.latency = Latency(current.rate, microframes(seconds), schedule)
                     elif not active:
@@ -669,7 +790,8 @@ def check_trace(path, mode, rates, seconds, schedule=None, formats=None, mixer=F
             raise AssertionError(f"Microframe {tick}, EP {ep:02x}: {exc}") from exc
 
     assert not expected and control is None and completed == len(rates), (completed, expected)
-    assert units == (MIXER_LOOP if mixer else []), f"Mixer requests {units}"
+    requests = [c.request() for c in controls or []] * len(rates)
+    assert units == (MIXER_LOOP if mixer else requests), f"Requests to units {units}"
     print(f"Beagle: SOF {min(intervals)/60:.3f}..{max(intervals)/60:.3f} us, EP0 NAKs {naks}")
     assert ack_gaps, "Missing control IN transactions"
     print(f"Beagle: estimated EP0 host ACK gap {min(ack_gaps):.1f}..{max(ack_gaps):.1f} ns")
