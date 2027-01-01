@@ -74,7 +74,13 @@ def run_phase(job, work, phase, prefix=()):
     return subprocess.run(run, input=json.dumps(job) if phase == "build" else "", text=True).returncode
 
 
-def main(launch=run_phase, adapters=("host_adapter", "device_adapter")):
+def new_work(bench):
+    """Make the job directory on the test PC and return its path."""
+    return subprocess.check_output(command(bench, "bash", "-c", 'mktemp -d "$HOME"/usb-run.XXXXXXXX'),
+                                   text=True).strip()
+
+
+def main(launch=run_phase, adapters=("host_adapter", "device_adapter"), new_work=new_work):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, add_help=False)
     parser.add_argument("--bench", required=True, help="Name in benches/ or path to a .yml file")
     parser.add_argument("--suite", required=True, choices=sorted(SUITES))
@@ -107,8 +113,7 @@ def main(launch=run_phase, adapters=("host_adapter", "device_adapter")):
     print(json.dumps(sources, indent=2), flush=True)
     if options.dry_run:
         return 0
-    work = subprocess.check_output(command(bench, "bash", "-c", 'mktemp -d "$HOME"/usb-run.XXXXXXXX'),
-                                   text=True).strip()
+    work = new_work(bench)
     print(f"Job on {bench.get('ssh', 'localhost')}: {work}", flush=True)
     stage(bench, work, sources)
     job = dict(bench=bench, suite=options.suite, sources=sources, pytest=pytest_args,
