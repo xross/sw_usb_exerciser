@@ -64,6 +64,12 @@ images:
       - -DSTREAM_FORMAT_INPUT_2_RESOLUTION_BITS=16
       - -DSTREAM_FORMAT_INPUT_3_RESOLUTION_BITS=24
       - -DHS_STREAM_FORMAT_INPUT_3_SUBSLOT_BYTES=3
+  # The reference image with MIDI through the serial port: 2AMi8o8mxxxxx.
+  # Two MIDI cables connect the output of each board to the input of the
+  # other.
+  midi:
+    variable: XUH_MIDI_AUDIO_DEVICE
+    flags: [-DI2S_LOOPBACK=1, -DUSB_LOOPBACK=0, -DMIDI=1]
   three:
     variable: XUH_THREE_DEVICE
     flags:

@@ -137,6 +137,20 @@ Streaming
    of a 24-bit sample. The device shall not lose or repeat a frame, and
    shall report the value of each control that the host set.
 
+.. req:: MIDI with audio streams
+   :id: R_MIDI
+   :status: supported
+   :tags: streaming, midi
+
+   A device with MIDI through its serial port shall send each USB MIDI event
+   of the host on its serial output, one time and in sequence. It shall send
+   one USB MIDI event to the host for each message on its serial input, one
+   time and in sequence. This applies while the device streams audio, while
+   the host changes the sample rate or sets and clears the audio interfaces,
+   and for each position of a MIDI transaction between the audio
+   transactions of a microframe. The requirements for the audio streams
+   apply without change.
+
 Service timing
 ==============
 
@@ -1035,6 +1049,106 @@ Optional latency tests
    one OUT gap differs from the omitted frames by up to 24 frames at 48 kHz.
    This test is thus expected to fail with the current ``lib_xua``.
 
+MIDI tests
+==========
+
+These tests use the device build with MIDI through the serial port
+(``2AMi8o8mxxxxx`` with the digital return). Two MIDI cables connect the MIDI
+output of each board to the MIDI input of the other. The MIDI traffic starts
+before the first stream and stops after the last one:
+
+* The host sends one USB MIDI event in a MIDI OUT packet each 9 microframes.
+  The host board receives the three bytes of each event on its MIDI input.
+* The host board sends a message of three bytes on its MIDI output each
+  990 µs, which is 97 % of the capacity of the serial connection. The host
+  sends a MIDI IN token each 11 microframes, and again in each microframe
+  while the device answers NAK. The device thus has one or two events for
+  each first token.
+* The host sends each MIDI OUT packet and each first MIDI IN token at a
+  position from 5 µs to 90 µs after the start of the microframe. The position
+  changes by 7 µs for each OUT packet and by 11 µs for each IN token. The
+  MIDI transactions are thus before, between and after the audio
+  transactions.
+
+MIDI criteria, for each test in this section: the host board gets the bytes
+of each event that the host sent, one time and in sequence. The host gets
+one event for each message that the host board sent, one time and in
+sequence, after not more than 8 events from the start of the two boards. The
+trace checker finds the same two sequences in the MIDI transactions, with
+alternate DATA0 and DATA1 packets and no IN packet longer than 512 bytes.
+
+.. test-spec:: MIDI in a loopback stream
+   :id: S_MIDI_LOOPBACK
+   :status: implemented
+   :tags: streaming, midi
+   :specifies: R_MIDI, R_STREAM, R_FEEDBACK
+
+   The stream of :need:`S_LOOPBACK`, with the host scheduler.
+
+   Pass criteria: the common criteria and the MIDI criteria.
+
+.. test-spec:: MIDI with token positions
+   :id: S_MIDI_TIMING
+   :status: implemented
+   :tags: timing, midi
+   :specifies: R_MIDI, R_TIMING
+
+   One stream of 1 s with each of the schedules of :need:`S_EXTREME`,
+   :need:`S_MOVE`, :need:`S_RANDOM` and :need:`S_POSITION`. The audio
+   transactions and the MIDI transactions both move in the microframe.
+
+   Pass criteria: the common criteria and the MIDI criteria.
+
+.. test-spec:: MIDI through restarts and sample rate changes
+   :id: S_MIDI_RESTART
+   :status: implemented
+   :tags: restart, midi
+   :specifies: R_MIDI, R_RESTART
+
+   The streams of :need:`S_RESTART`. The MIDI traffic continues while the
+   host stops a stream, changes the sample rate and starts the next stream.
+
+   Pass criteria: the common criteria and the MIDI criteria.
+
+.. test-spec:: MIDI with missed audio transactions
+   :id: S_MIDI_GAPS
+   :status: implemented
+   :tags: recovery, midi
+   :specifies: R_MIDI, R_IN_GAP, R_OUT_GAP
+   :rate: 48000, 192000
+
+   One stream of 1 s with fixed token positions and 64 missed IN
+   transactions, 64 missed OUT transactions, or 64 missed IN transactions
+   with 16 missed OUT transactions inside them.
+
+   Pass criteria: those of :need:`S_IN_GAP`, :need:`S_OUT_GAP` and
+   :need:`S_BOTH_GAPS`, and the MIDI criteria.
+
+.. test-spec:: MIDI with independent interfaces
+   :id: S_MIDI_SPLIT
+   :status: implemented
+   :tags: streaming, midi
+   :specifies: R_MIDI, R_START, R_STOP
+   :rate: 48000, 192000
+
+   Two streams of 1 s in which the host sets and clears the two audio
+   interfaces at different times, as in :need:`S_SPLIT`: capture first,
+   playback first, and capture then playback.
+
+   Pass criteria: those of :need:`S_SPLIT` and the MIDI criteria.
+
+.. test-spec:: MIDI with volume and mute requests
+   :id: S_MIDI_VOLUME
+   :status: implemented
+   :tags: streaming, control, midi
+   :specifies: R_MIDI, R_VOLUME
+   :rate: 48000
+
+   The first sequence of :need:`S_VOLUME`: control, bulk and isochronous
+   transfers at the same time.
+
+   Pass criteria: those of :need:`S_VOLUME` and the MIDI criteria.
+
 Optional random sessions
 ========================
 
@@ -1132,6 +1246,20 @@ They do not use hardware.
    subslot size, and the 24-bit signal in a stream that has 16-bit samples.
    It must fail a trace in which a SET_INTERFACE request selects a
    different alternate setting from that of the test.
+
+.. test-spec:: Checker reads the MIDI sequences
+   :id: S_CHK_MIDI
+   :status: implemented
+   :tags: test-bench, midi
+   :specifies: R_CHECKER
+
+   The checker must accept the two MIDI sequences with an OUT packet that
+   the device answered with NAK and sent again, and with one event before
+   the sequence of the device. It must reject an event two times, a missing
+   event, one incorrect byte, two data packets with the same data PID, an IN
+   packet that is not a whole number of events, an IN packet of more than
+   512 bytes, nine events before the sequence, and a session with no event
+   in one direction.
 
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG

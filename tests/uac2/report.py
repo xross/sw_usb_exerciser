@@ -29,8 +29,10 @@ BUILDS = {
     # The same with one channel and with three channels.
     "mono": ("XUH_MONO_DEVICE_XE", "XUH_MONO_DEVICE_REV", "Device firmware, one channel"),
     "three": ("XUH_THREE_DEVICE_XE", "XUH_THREE_DEVICE_REV", "Device firmware, three channels"),
+    # The reference configuration with MIDI through the serial port: 2AMi8o8mxxxxx.
+    "midi": ("XUH_MIDI_AUDIO_DEVICE_XE", "XUH_MIDI_AUDIO_DEVICE_REV", "Device firmware, MIDI"),
 }
-LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
+LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control", 0x02: "MIDI OUT", 0x83: "MIDI IN"}
 
 
 def setup(data):

@@ -636,3 +636,52 @@ def test_format_check_requires_the_alternate_setting_of_each_stream(tmp_path):
     # With the correct requests, the first fault is the stream without transactions.
     with pytest.raises(AssertionError, match=r"^\(1, 0\)$"):
         check_trace(trace(3, 3), "loopback", [48000], 0.001, formats=[(3, 3)])
+
+
+def midi_data(pid, *events):
+    return bytes([pid]) + b"".join(events) + b"\x00\x00"
+
+
+@spec("S_CHK_MIDI")
+def test_midi_check_requires_each_event_one_time_and_in_sequence():
+    from .midi import MidiTraffic, event
+
+    ack, nak = b"\xd2", b"\x5a"
+    out = lambda k: event(9, 0x90, k)
+    into = lambda k: event(8, 0x80, k)
+
+    def traffic():
+        m = MidiTraffic()
+        m.out(midi_data(0xc3, out(0)), ack, 600, "SOF", True)
+        m.out(midi_data(0x4b, out(1)), nak, 900, "audio OUT", True)  # The device did not accept this packet.
+        m.out(midi_data(0x4b, out(1)), ack, 600, "SOF", True)
+        # Events from the start of the boards, then two packets of the sequence.
+        m.into(midi_data(0xc3, b"\x0f\xfe\x00\x00", into(0)), ack, 1200, "audio IN", True)
+        m.into(midi_data(0x4b, into(1), into(2)), ack, 3000, "feedback", False)
+        return m
+
+    m = traffic()
+    m.finish()
+    assert (m.sent, m.received, m.before_first, m.naks["OUT"], m.longest) == (2, 3, 1, 1, 8)
+    assert m.after["OUT"] == {"SOF": 2} and m.after["IN"] == {"audio IN": 1, "feedback": 1}
+    # An event two times, an event that is missing, and a different byte.
+    with pytest.raises(AssertionError, match="MIDI OUT event 2"):
+        traffic().out(midi_data(0xc3, out(1)), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN event 3"):
+        traffic().into(midi_data(0xc3, into(4)), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN event 3"):
+        traffic().into(midi_data(0xc3, into(3)[:3] + b"\x7f"), ack, 600, "SOF", True)
+    # The same data PID two times, a length that is not a number of events, and a packet that is too long.
+    with pytest.raises(AssertionError, match="two packets with DATA1"):
+        traffic().out(midi_data(0x4b, out(2)), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN packet of 5 bytes"):
+        traffic().into(midi_data(0xc3, into(3), b"\x08"), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN packet of 516 bytes"):
+        traffic().into(midi_data(0xc3, *(into(k) for k in range(3, 132))), ack, 600, "SOF", True)
+    # More than eight events before the sequence, and no event in one direction.
+    with pytest.raises(AssertionError, match="before the sequence"):
+        MidiTraffic().into(midi_data(0xc3, *[b"\x0f\xfe\x00\x00"] * 9), ack, 600, "SOF", True)
+    m = MidiTraffic()
+    m.out(midi_data(0xc3, out(0)), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="0 from the device"):
+        m.finish()

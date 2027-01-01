@@ -115,6 +115,17 @@ def uac2_odd(tmp_path):
 
 
 @pytest.fixture
+def uac2_midi(tmp_path):
+    """Run one loopback session with MIDI traffic in the two directions.
+
+    The device build has MIDI through its serial port, and two MIDI cables
+    connect the boards.
+    """
+    run = session(tmp_path, "loopback", "midi", "device build with MIDI")
+    return lambda rates, seconds=2, **schedule: run(rates, seconds, midi=True, **schedule)
+
+
+@pytest.fixture
 def uac2_build(tmp_path):
     """Run one loopback session with the named device build."""
     def run(build, channels, rates, seconds=2, **schedule):

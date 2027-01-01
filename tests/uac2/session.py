@@ -5,6 +5,7 @@ import re
 
 from common.session import run_pair
 from .latency import check_recovery
+from .midi import MidiTraffic
 from .report import BUILDS, configuration, publish
 from .trace import FORMATS, Schedule, check_trace, microframes
 
@@ -19,7 +20,7 @@ history = []
 
 def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=1,
         recovery=0, prime=0, keep_trace=True, repeat=1, end=0, split=None, formats=None, build=None,
-        mixer=False, latency_limit=None, channels=8, controls=None):
+        mixer=False, latency_limit=None, channels=8, controls=None, midi=False):
     """The caller reserves both adapters and supplies the two images.
 
     The host runs the list of rates ``repeat`` times in one enumeration.
@@ -29,6 +30,8 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     ``channels`` is the channel count of the device build, in each direction.
     ``controls`` is a list of ``trace.Control``: volume and mute requests that
     the host sends in the stream, in the order of their microframes.
+    With ``midi`` the host application also has MIDI traffic in the two
+    directions, from before the first stream to after the last one.
     """
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000}
@@ -50,9 +53,10 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
         "Only the analogue test can check a stream with one interface")
     assert not mixer or (mode == "analogue" and len(set(rates)) == 1), (
         "The mixer loop requires the analogue test and one sample rate")
-    app = "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2"
+    assert not midi or mode == "loopback", "The MIDI host application has the loopback check"
+    app = "app_xuh_uac2_analogue" if mode == "analogue" else "app_xuh_uac2_midi" if midi else "app_xuh_uac2"
     host_xe = Path(__file__).resolve().parents[2] / app / "bin" / f"{app}.xe"
-    build = build or ("analogue" if mode == "analogue" else "reference")
+    build = build or ("analogue" if mode == "analogue" else "midi" if midi else "reference")
     device_xe = Path(os.environ[BUILDS[build][0]])
     marker = f"PASS: UAC2 {mode} {rates[0]} Hz, {len(rates)} streams, {ms} ms each"
     assert not controls or (schedule and mode == "loopback" and len(rates) == 1 and not formats), (
@@ -65,10 +69,15 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
                            formats, build, mixer, channels)
     trace = tmp_path / "beagle.tsv"
     error = None
+    traffic = MidiTraffic() if midi else None
     try:
-        run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
-                 lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"],
-                                          channels, controls))
+        try:
+            run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,
+                     lambda path: check_trace(path, mode, rates, seconds, schedule, formats, mixer, config["latency"],
+                                              channels, controls, traffic))
+        finally:
+            if traffic:
+                config["midi"] = traffic.summary()
         if latency_limit is not None:
             config["latencyLimit"] = latency_limit
             assert len(config["latency"]) == 1

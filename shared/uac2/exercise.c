@@ -9,6 +9,9 @@
 #include "meter.h"
 static chanend_t meter_chan;
 #endif
+#ifdef UAC2_MIDI
+#include "midi_link.h"
+#endif
 
 /* Stop playback TAIL microframes before capture, as an application does.
  * The device can then return every frame before its interfaces are cleared. */
@@ -927,7 +930,12 @@ void exercise(chanend c_out[2], chanend c_in[3])
     XUH_Host host;
     XUH_Device device;
     Audio audio;
+#ifdef UAC2_MIDI
+    /* One more slot in each direction for the MIDI endpoints */
+    XUH_Host_Init(&host, c_out[0], c_in[0], c_out + 1, 2, c_in + 1, 3);
+#else
     XUH_Host_Init(&host, c_out[0], c_in[0], c_out + 1, 1, c_in + 1, 2);
+#endif
     XUH_Status status = XUH_Host_WaitForDevice(&host, &device);
     if (status != XUH_OK) {
         printf("FAIL: enumeration %d\n", status);
@@ -941,6 +949,16 @@ void exercise(chanend c_out[2], chanend c_in[3])
         exit(1);
     }
     channels = audio.channels;
+#ifdef UAC2_MIDI
+    /* The MIDI traffic starts here and continues through all streams,
+     * including the requests between them. */
+    status = midi_start(&host, &device);
+    if (status != XUH_OK)
+    {
+        printf("FAIL: MIDI init %d\n", status);
+        exit(1);
+    }
+#endif
 #ifdef UAC2_ANALOGUE
     if (mixer_loop) {
         /* A new sample rate stops the audio of the device. Set the rate and
@@ -1014,6 +1032,13 @@ void exercise(chanend c_out[2], chanend c_in[3])
             puts("FAIL: the mixer loop of the device was interrupted");
             exit(1);
         }
+    }
+#endif
+#ifdef UAC2_MIDI
+    if (midi_finish())
+    {
+        puts("FAIL: MIDI traffic in the audio streams");
+        exit(1);
     }
 #endif
 #if defined(UAC2_LOOPBACK)
