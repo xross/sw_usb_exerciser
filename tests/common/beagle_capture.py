@@ -83,6 +83,7 @@ def _stream(bg, handle, capacity, control, trace, log):
     buffer = bg.array_u08(1100)
     payload = memoryview(buffer)
     packets = size = peak = 0
+    previous, repeats = None, 0
     started = monotonic()
     next_sample = started
     print(f"Capture enabled, host buffer {capacity} B; waiting for first read", file=log)
@@ -91,6 +92,13 @@ def _stream(bg, handle, capacity, control, trace, log):
         n, status, events, start, duration, _, _ = bg.bg_usb2_read(handle, buffer)
         if n < 0:
             raise RuntimeError(f"bg_usb2_read: {bg.bg_status_string(n)}")
+        # The analyser API can give one record without end: the same time,
+        # events and data. Stop, or the trace gets millions of copies.
+        record = (start, events, bytes(payload[:n]))
+        repeats = repeats + 1 if n and record == previous else 0
+        previous = record
+        if repeats >= 1000:
+            raise RuntimeError(f"Beagle gave the same record {repeats} times: time {start}, events {events:#x}")
         idle = not n and status == bg.BG_READ_TIMEOUT
         if not idle or events:
             trace.write(f"{start}\t{duration}\t{status}\t{events}\t{payload[:n].hex()}\n")
