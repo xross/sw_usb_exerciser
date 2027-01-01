@@ -60,8 +60,8 @@ without ``I2S_LOOPBACK``::
 Device under test
 *****************
 
-The regression builds four images of the same target. The reference
-image uses this configuration:
+The regression builds five images of the same application. Four have the
+same target. The reference image uses this configuration:
 
 * USB Audio Class 2.0 at high speed, asynchronous, with explicit feedback.
 * Eight playback channels and eight capture channels.
@@ -93,6 +93,28 @@ The mixer test (:need:`S_MIXER`) uses the analogue configuration with
 eight mixes (``MAX_MIX_COUNT=8``). The host sets the device mixer with
 the class requests of ``lib_xua``: mixer unit 60 and output channel map 51.
 
+The 32-channel tests (:need:`S_CHANNELS32`, :need:`S_CHANNELS32_SOAK`) use
+the target ``2AMi32o32xxxxxx_tdm8_mix8_hibw``, which has an 800 MHz system
+clock:
+
+* 32 playback channels and 32 capture channels, as TDM on the I2S lines.
+* Eight mixes.
+* Sample rates of 44.1, 48, 88.2 and 96 kHz.
+* Data endpoints with two transactions in a microframe (high-bandwidth
+  endpoints) of not more than 832 bytes each. A frame has 128 bytes, thus
+  the 11 to 13 frames of a microframe at 88.2 and 96 kHz need two
+  transactions.
+* The LRCLK check of AudioHub (``_XUA_ENABLE_I2S_TIMING_CHECK=1``): the
+  device stops if AudioHub misses the time of an LRCLK edge.
+
+The host for this image is ``app_xuh_uac2_32ch``. It is ``app_xuh_uac2``
+built for 32 channels. The codecs of the board return only eight channels
+on the I2S lines. Before each stream the host thus sets the capture
+channel map of the device (unit 52), and each capture channel gets the
+playback channel of the same number from the mixer of the device. The
+samples go through the USB buffers and the mixer while AudioHub runs TDM.
+They do not go through the I2S pins.
+
 The run information in :doc:`test_results` identifies the firmware of each
 run.
 
@@ -101,13 +123,14 @@ Test signal
 ***********
 
 Each 32-bit sample contains the channel number and a 17-bit frame counter.
-Channel *c* (1 to 8) of frame *n* has the value::
+Channel *c* (1 to 8, or 1 to 32 for the 32-channel image) of frame *n* has
+the value::
 
     c << 25 | (n & 0x1ffff) << 8
 
 The frame counter starts at zero in each stream. A checker can thus find a
 lost, repeated, late or exchanged sample from the data alone, on each
-channel. A silent frame has the value zero on all eight channels.
+channel. A silent frame has the value zero on all channels.
 
 A subslot of three bytes contains the three most significant bytes of this
 value. If playback or capture has 16-bit samples, the device returns only

@@ -219,6 +219,8 @@ Append one of these examples after ``--`` in the runner command:
      - ``-k test_mixer_loop_continues``
    * - Stream formats and changes
      - ``-k test_stream_format``
+   * - 32 channels with two transactions in a microframe
+     - ``-k test_32_channels``
    * - Late capture and single gaps
      - ``-k 'test_late_capture or test_single_gap'``
    * - IN gap sweep at 96 kHz
@@ -254,12 +256,14 @@ least one hardware session::
 Time and disk space
 *******************
 
-The standard suite has 216 hardware sessions and 29 checker tests
-(245 cases). The optional checks add 12 hardware sessions (257 cases).
-Allow about 75 minutes plus build time. On the reference bench, the
+The standard suite has 221 hardware sessions and 30 checker tests
+(251 cases). The optional checks add 12 hardware sessions (263 cases).
+Allow about 80 minutes plus build time. On the reference bench, the
 210-session run took 71 minutes, including six 60-second streams. The
 six capture overflow sessions took another two minutes with the same
-images. The 216 session reports used 6.4 GB in total.
+images. The 216 session reports used 6.4 GB in total. The five
+32-channel sessions took four minutes, and the report of the 60-second
+session at 96 kHz used 1.6 GB.
 
 Allow space for the builds, all archived sessions and one raw capture
 at the same time. At 192 kHz the raw capture uses approximately 52 MB/s,

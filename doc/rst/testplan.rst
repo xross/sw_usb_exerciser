@@ -555,7 +555,8 @@ Streaming tests
    One stream of 2 s with the normal host scheduler. At 44.1 kHz each
    microframe has one transaction of each data endpoint. At 48 kHz a
    microframe with seven frames has two. At 88.2 and 96 kHz each microframe
-   has two.
+   has two. On the reference bench no microframe at 48 kHz had seven
+   frames, thus 88.2 and 96 kHz are the rates that show two transactions.
 
    Pass criteria: the common criteria, for all 32 channels. In a microframe
    with two transactions, the data PIDs are MDATA then DATA1 for playback,

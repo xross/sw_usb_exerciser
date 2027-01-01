@@ -122,6 +122,38 @@ Each block of 10 ms must have 30 rising zero crossings, with a tolerance
 of one, and no interval between two crossings can be more than 19 samples.
 The test passes ``mixer`` to the host application before the schedule.
 
+32 channels
+===========
+
+The device target ``2AMi32o32xxxxxx_tdm8_mix8_hibw`` has 32 channels in
+each direction, and its data endpoints have two transactions in a
+microframe. Build it with digital loopback and the LRCLK check of
+AudioHub, and give its path in ``XUH_CHANNELS32_DEVICE_XE``::
+
+    cmake -E rm -rf "$app/.build_2AMi32o32xxxxxx_tdm8_mix8_hibw"
+    cmake -G "Unix Makefiles" -S "$app" -B "$app/build_channels32" \
+        "-DEXTRA_BUILD_FLAGS=-DI2S_LOOPBACK=1;-DUSB_LOOPBACK=0;-D_XUA_ENABLE_I2S_TIMING_CHECK=1"
+    xmake -C "$app/build_channels32" -j3 2AMi32o32xxxxxx_tdm8_mix8_hibw
+
+The host application is ``app_xuh_uac2_32ch``. The host build makes it
+with the other two applications. Select the build with
+``XUH_AUDIO_BUILD``. Use 44.1, 48, 88.2 or 96 kHz::
+
+    XUH_AUDIO_BUILD=channels32 XUH_AUDIO_RATES=96000 XUH_AUDIO_SECONDS=2 \
+        python -m pytest -vs tests/test_uac2.py
+
+The test passes ``monitor`` to the host application. Before each stream
+the host then sets the capture channel map of the device (unit 52), and
+each capture channel gets the playback channel of the same number from
+the mixer. The board cannot return 32 channels on its I2S lines.
+
+When the frames of a microframe are more than 832 bytes, the host sends
+them in two OUT transactions, MDATA then DATA1, and reads two IN
+transactions, DATA1 then DATA0. The trace checker joins the two
+transactions before it checks the samples, and it checks the data PIDs.
+If AudioHub misses the time of an LRCLK edge, the device stops and the
+stream fails.
+
 Stream formats
 ==============
 
