@@ -115,6 +115,16 @@ Streaming
    stops playback or capture, and while the two interfaces are idle. A
    change of the sample rate can interrupt it.
 
+.. req:: Two channels and low sample rates
+   :id: R_STEREO
+   :status: supported
+   :tags: streaming, format
+
+   A device build with two channels in each direction shall meet
+   :need:`R_STREAM`, :need:`R_START`, :need:`R_STOP`, :need:`R_RESTART`,
+   :need:`R_TIMING`, :need:`R_IN_GAP` and :need:`R_OUT_GAP` at 16, 32, 44.1,
+   48, 96 and 192 kHz, in each alternate setting of :need:`R_FORMAT`.
+
 Service timing
 ==============
 
@@ -533,6 +543,61 @@ Streaming tests
    restarts at the same rate and 89 rate changes.
 
    Pass criteria: as :need:`S_RESTART`, for each of the 120 streams.
+
+Two-channel tests
+=================
+
+These tests use the device build with two channels in each direction
+(see :doc:`testbench`). It supports 16 kHz to 192 kHz and has the three
+alternate settings of :need:`S_FORMAT`. Each test runs at 16, 32, 44.1,
+48, 96 and 192 kHz, unless it gives a different sequence. A packet of
+packed 24-bit samples can have an odd number of samples only with an odd
+number of channels, thus these tests do not send or receive such a packet.
+
+.. test-spec:: Two-channel loopback in each stream format
+   :id: S_STEREO
+   :status: implemented
+   :tags: streaming, format
+   :specifies: R_STEREO
+
+   One stream of 1 s with the normal host scheduler, for each pair of
+   alternate settings of :need:`S_FORMAT` and for alternate setting 1 in the
+   two directions.
+
+   Pass criteria: the common criteria, with two channels in each frame.
+
+.. test-spec:: Two-channel restarts and sample rate changes
+   :id: S_STEREO_RESTART
+   :status: implemented
+   :tags: restart
+   :specifies: R_STEREO
+
+   Nine streams of 0.5 s in one enumeration, in this sequence: 16, 16, 32,
+   32, 44.1, 48, 96, 192 and 16 kHz.
+
+   Pass criteria: as :need:`S_RESTART`, for each of the nine streams.
+
+.. test-spec:: Two-channel token positions
+   :id: S_STEREO_TIMING
+   :status: implemented
+   :tags: timing
+   :specifies: R_STEREO
+
+   One stream of 1 s with each of the schedules of :need:`S_EXTREME`,
+   :need:`S_RANDOM` and :need:`S_POSITION`.
+
+   Pass criteria: the common criteria.
+
+.. test-spec:: Two-channel missed IN and OUT transactions
+   :id: S_STEREO_GAPS
+   :status: implemented
+   :tags: recovery
+   :specifies: R_STEREO
+
+   The streams of :need:`S_LATE_IN`, :need:`S_IN_GAP`, :need:`S_OUT_GAP`,
+   :need:`S_IN_SWEEP` and :need:`S_OUT_SWEEP`.
+
+   Pass criteria: those of the specification of each stream.
 
 Service timing tests
 ====================
@@ -963,9 +1028,10 @@ This plan does not test:
 * full-speed operation and USB Audio Class 1.0;
 * high-bandwidth isochronous endpoints (more than one transaction for each
   microframe);
-* other channel counts and device configurations. With eight channels a
-  packet always has an even number of samples, thus the tests do not send
-  or receive a packed 24-bit packet with an odd number of samples;
+* channel counts other than eight and two, and other device
+  configurations. With an even number of channels a packet always has an
+  even number of samples, thus the tests do not send or receive a packed
+  24-bit packet with an odd number of samples;
 * 32-bit samples, DSD and DSD over PCM (a simulator test in ``lib_xua``
   checks the order of the DSD bits);
 * the mixer with ``XUA_LOW_POWER_NON_STREAMING`` set, mix levels, and

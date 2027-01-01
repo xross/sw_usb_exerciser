@@ -24,6 +24,8 @@ BUILDS = {
     "formats": ("XUH_FORMAT_DEVICE_XE", "XUH_FORMAT_DEVICE_REV", "Device firmware, stream formats"),
     # The reference configuration with eight mixes, without the digital return.
     "mixer": ("XUH_MIXER_DEVICE_XE", "XUH_MIXER_DEVICE_REV", "Device firmware, mixer"),
+    # Two channels, 16 kHz to 192 kHz, with three alternate settings of each streaming interface.
+    "stereo": ("XUH_STEREO_DEVICE_XE", "XUH_STEREO_DEVICE_REV", "Device firmware, two channels"),
 }
 LABEL = {CAPTURE: "IN", PLAYBACK: "OUT", FEEDBACK: "FB", 0: "Control"}
 
@@ -48,9 +50,10 @@ def setup(data):
 class GapMeasurements:
     """Measure every recovery even if the strict checker stopped at the first error."""
 
-    def __init__(self, stream, schedule):
+    def __init__(self, stream, schedule, channels=CHANNELS):
         self.stream = stream
         self.schedule = schedule
+        self.channels = channels
         self.expected = None
         self.case = None
         self.out = schedule.skip == PLAYBACK
@@ -68,14 +71,14 @@ class GapMeasurements:
                 # The value the host uses during the gap, then the first two after it.
                 self.case.update(held=self.held, values=[])
             self.stream["sweep"].append(self.case)
-        if len(data) % 32 or not data:
+        if len(data) % (4 * self.channels) or not data:
             if self.case:
                 self.case["corrupt"] += 1
             return
         if self.schedule.retention and self.case and self.case["tick"] == tick:
             self.case.update(resumeOffset=offset, expected=self.expected,
                              first=(int.from_bytes(data[:4], "little") >> 8) & 0x1ffff)
-        for words in iter_unpack("<8I", data):
+        for words in iter_unpack(f"<{self.channels}I", data):
             if not any(words) and index >= self.schedule.seconds * 8000 - TAIL:
                 continue  # Playback has stopped. The strict check covers the end of the stream.
             if not any(words) and (self.expected is None or self.out):
@@ -199,7 +202,7 @@ def index_trace(trace, out, summary, schedule):
                                        endpoints={}, gaps=[], series=[])
                         streams.append(current)
                         if schedule and schedule.sweep:
-                            measurement = GapMeasurements(current, schedule)
+                            measurement = GapMeasurements(current, schedule, summary.get("channels", CHANNELS))
                         last.clear()
                     current["end"] = tick
                     offset = start - sof
@@ -232,7 +235,7 @@ def index_trace(trace, out, summary, schedule):
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)
                     # Interface 1 is playback and interface 2 is capture.
                     subslot = FORMATS.get(alternates.get(2 if ep == CAPTURE else 1), FORMATS[1])[0]
-                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) // (CHANNELS * subslot)} PCM frames"
+                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) // (summary.get('channels', CHANNELS) * subslot)} PCM frames"
                     bucket = (tick - current["start"]) // step
                     if not current["series"] or current["series"][-1][0] != bucket:
                         current["series"].append([bucket, tick, {}])
@@ -260,14 +263,14 @@ def publish(source, root, config, schedule, error=None):
 
 
 def configuration(rates, seconds, mode, order, jitter, seed, skip, images=(), split=None, formats=None,
-                  build=None, mixer=False):
+                  build=None, mixer=False, channels=CHANNELS):
     build = build or ("analogue" if mode == "analogue" else "reference")
     # The subslot sizes of each direction, in the order of their first use.
     used = [list(dict.fromkeys(FORMATS[pair[i]][0] for pair in formats or [(1, 1)])) for i in (0, 1)]
     subslots = " · ".join(f"{name} {', '.join(f'{size * 8}-bit' for size in sizes)} subslots"
                           for name, sizes in zip(("OUT", "IN"), used))
     return dict(rates=rates, seconds=seconds, mode=mode, schedule=order or "normal", jitter=jitter, latency=[],
-                seed=seed, skip=skip, split=split, formats=formats, build=build, mixer=mixer,
+                seed=seed, skip=skip, split=split, formats=formats, build=build, mixer=mixer, channels=channels,
                 subslots=subslots if formats else "32-bit subslots",
                 firmware=os.getenv(BUILDS[build][1], "unknown"),
                 revision=os.getenv("XUH_HOST_REV") or (revision() if images else "unknown"),

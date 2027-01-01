@@ -3,16 +3,18 @@
 
 #include "xuh_host.h"
 
-/* XK-AUDIO-316-MC, 2AMi8o8xxxxxx: eight channels of Type I PCM. Each
- * alternate setting has its own subslot size of two, three or four bytes. */
+/* XK-AUDIO-316-MC, such as 2AMi8o8xxxxxx: one to eight channels of Type I
+ * PCM, with the same number for playback and for capture. Each alternate
+ * setting has its own subslot size of two, three or four bytes. */
 enum {
-    CHANNELS = 8, MAX_ALTERNATES = 3,
+    MAX_CHANNELS = 8, MAX_ALTERNATES = 3,
     MICROFRAMES = 8000, MAX_FRAMES = 192000 / MICROFRAMES + 1,
     FB_INTERVAL = 4, FB_PERIOD = 1 << (FB_INTERVAL - 1)
 };
 
 /* One alternate setting. An alternate that the device does not have, or
- * that is not eight channels of PCM, has a subslot of zero. */
+ * that is not PCM with the channel count of the device, has a subslot of
+ * zero. */
 typedef struct {
     unsigned subslot, bits; /* Bytes for each sample, and bits that it uses */
     unsigned capacity;      /* wMaxPacketSize */
@@ -24,6 +26,7 @@ typedef struct {
     XUH_Ep out, in, feedback;
     unsigned playback, capture; /* AudioStreaming interface numbers */
     unsigned clockIndex, rate;
+    unsigned channels;          /* Of each frame, in the two directions */
     Format formats[2][MAX_ALTERNATES + 1]; /* By direction and alternate setting */
     unsigned alternate[2];                 /* Alternate setting of each stream */
 } Audio;

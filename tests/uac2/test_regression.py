@@ -182,3 +182,58 @@ def test_in_and_out_gaps(uac2, rate, gaps):
 @spec("S_AFTER_GAP")
 def test_restart_after_gap(uac2, rate, gap):
     uac2([rate] * 4, seconds=0.25, order=FIXED, skip=gap, recovery=1, end=1)
+
+
+# The device build with two channels: 16 kHz to 192 kHz, and the alternate
+# settings of the format tests. The sample rates are not those of the
+# reference build, thus these tests do not use the rate of the test plan.
+STEREO_RATES = [16000, 32000, 44100, 48000, 96000, 192000]
+stereo_rate = pytest.mark.parametrize("stereo_rate", STEREO_RATES)
+
+
+@pytest.mark.parametrize("alternates", [
+    pytest.param((1, 1), id="24-bit"),
+    pytest.param((3, 3), id="packed-24-bit"),
+    pytest.param((2, 2), id="16-bit"),
+    pytest.param((3, 1), id="packed-playback"),
+    pytest.param((1, 3), id="packed-capture"),
+])
+@stereo_rate
+@spec("S_STEREO")
+def test_stereo_loopback(uac2_stereo, stereo_rate, alternates):
+    uac2_stereo([stereo_rate], seconds=1, formats=alternates)
+
+
+@spec("S_STEREO_RESTART")
+def test_stereo_restart(uac2_stereo):
+    # Each rate two times: a restart at the same rate, then a new rate.
+    uac2_stereo([16000, 16000, 32000, 32000, 44100, 48000, 96000, 192000, 16000], seconds=0.5)
+
+
+@pytest.mark.parametrize("profile, prime", [
+    pytest.param("extreme", 0, id="extreme"),
+    pytest.param("random", 80, id="random"),
+    pytest.param("sweep", 80, id="sweep"),
+])
+@stereo_rate
+@spec("S_STEREO_TIMING")
+def test_stereo_timing_profile(uac2_stereo, stereo_rate, profile, prime):
+    uac2_stereo([stereo_rate], seconds=1, order=profile, prime=prime)
+
+
+@pytest.mark.parametrize("skip", [
+    pytest.param("IN:0:16", id="late-capture"),
+    pytest.param("IN:4000:64", id="in-gap"),
+    pytest.param("OUT:4000:64", id="out-gap"),
+])
+@stereo_rate
+@spec("S_STEREO_GAPS")
+def test_stereo_single_gap(uac2_stereo, stereo_rate, skip):
+    uac2_stereo([stereo_rate], seconds=1, order=FIXED, skip=skip, recovery=1)
+
+
+@pytest.mark.parametrize("endpoint", ["IN", "OUT"])
+@stereo_rate
+@spec("S_STEREO_GAPS")
+def test_stereo_gap_sweep(uac2_stereo, stereo_rate, endpoint):
+    uac2_stereo([stereo_rate], seconds=5, order=FIXED, skip=f"{endpoint}:sweep", recovery=1)
