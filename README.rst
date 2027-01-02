@@ -68,12 +68,24 @@ the device must return. The host makes no verdict. Each test compares the
 results of the host and the bulk transactions in the Beagle capture with
 the behaviour that it expects.
 
-The suite builds three device images. ``serial`` is the configuration with
+The suite builds six device images. ``serial`` is the configuration with
 MIDI through the serial port. ``loop`` returns each event to the host in
 the MIDI task (``MIDI_LOOPBACK``), so the bench needs no MIDI cable.
 ``loop_fs`` is the same at full speed::
 
     python scripts/regression.py --bench lab --suite midi --lib-xua origin/develop
+
+``serial_fs``, ``uac1`` and ``uac1_sync`` have MIDI through the serial port
+at full speed: USB Audio Class 2.0 at full speed, and USB Audio Class 1.0 in
+its asynchronous and synchronous modes. The tests of
+``tests/midi/test_full_speed.py`` use these images and ``serial`` with the
+``traffic`` step of the host: MIDI events on the bulk endpoints and serial
+MIDI bytes to the device at the same time. For these tests, two MIDI cables
+must connect the MIDI output of each board to the MIDI input of the other.
+
+``lib_xuh`` has no isochronous transfers at full speed. The full-speed tests
+thus have no audio streams. They check the descriptors, and the MIDI traffic
+while the host sets and clears the audio streaming interfaces.
 
 For an investigation, ``--midi-steps`` runs a list of steps and prints the
 results::

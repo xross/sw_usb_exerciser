@@ -266,12 +266,20 @@ void midi_usb(chanend_t c_wire)
     }
     result.out_pending = (unsigned)active_out;
 
-    /* The end of the bytes to the device, then the events that it still has */
+    /* The end of the bytes to the device, then the events that it still
+     * has. midi_wire() completes its message or its table first: continue
+     * to take the IN packets in that time. */
     chan_out_word(c_wire, WIRE_STOP);
-    result.wire_sent = chan_in_word(c_wire);
-    start = hwtimer_get_time(timer);
-    while (hwtimer_get_time(timer) - start < SETTLE_TICKS)
+    result.wire[WIRE_RUNNING] = 1;
+    start = poll = hwtimer_get_time(timer);
+    while (result.wire[WIRE_RUNNING] || hwtimer_get_time(timer) - start < SETTLE_TICKS)
     {
+        if (result.wire[WIRE_RUNNING] && hwtimer_get_time(timer) - poll >= POLL_TICKS / 10)
+        {
+            poll = hwtimer_get_time(timer);
+            read_wire(c_wire);
+            start = poll;
+        }
         if (!active_in)
         {
             if (XUH_SubmitIn(ep_in, (unsigned char *)in_buffer))
@@ -291,6 +299,7 @@ void midi_usb(chanend_t c_wire)
         }
     }
     read_wire(c_wire);
+    result.wire_sent = result.wire[WIRE_SENT];
     state = DONE;
     for (;;) hwtimer_delay(timer, SETTLE_TICKS);
 }
@@ -326,15 +335,23 @@ XUH_Status midi_start(XUH_Host *host, const XUH_Device *device)
         if (ep->address & XUH_DIR_IN) in = ep;
         else out = ep;
     }
-    if (!out || !in || in->maxPacketSize > IN_BYTES || out->maxPacketSize < 4 * plan.out_events)
-        return XUH_ERR_UNSUPPORTED;
-    XUH_Status status = XUH_Host_ClaimEndpoint(host, out->address, &ep_out);
-    if (status == XUH_OK) status = XUH_Host_ClaimEndpoint(host, in->address, &ep_in);
+    if (!out || !in || in->maxPacketSize > IN_BYTES) return XUH_ERR_UNSUPPORTED;
+    XUH_Ep claimed_out, claimed_in;
+    XUH_Status status = XUH_Host_ClaimEndpoint(host, out->address, &claimed_out);
+    if (status == XUH_OK) status = XUH_Host_ClaimEndpoint(host, in->address, &claimed_in);
     if (status != XUH_OK) return status;
-    printf("MIDI: interface %u, OUT %02x, IN %02x; %u events in an OUT packet each %u microframes, "
-           "IN each %u microframes, no IN for %u ms at %u ms, pattern %u\n",
-           itf->number, out->address, in->address, plan.out_events, plan.out_period, plan.in_period,
-           plan.hold_length, plan.hold_at, plan.pattern);
+    printf("MIDI: interface %u, OUT %02x, IN %02x\n", itf->number, out->address, in->address);
+    return midi_start_on(claimed_out, claimed_in, out->maxPacketSize);
+}
+
+XUH_Status midi_start_on(XUH_Ep out, XUH_Ep in, unsigned out_size)
+{
+    if (state != IDLE || out_size < 4 * plan.out_events) return XUH_ERR_UNSUPPORTED;
+    ep_out = out;
+    ep_in = in;
+    printf("MIDI plan: %u events in an OUT packet each %u ticks, IN each %u ticks, no IN for %u ms at %u ms, "
+           "pattern %u\n",
+           plan.out_events, plan.out_period, plan.in_period, plan.hold_length, plan.hold_at, plan.pattern);
     state = RUN;
     return XUH_OK;
 }

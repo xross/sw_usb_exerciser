@@ -15,6 +15,12 @@
  *                       device.
  *   ctl:TYPE:REQUEST:VALUE:INDEX[:HEX]   Control request (hexadecimal
  *                       fields). An IN request gives its length as HEX.
+ *   traffic:E:P:Q:H:L:W Start the MIDI traffic of ../uac2/midi_link.h on
+ *                       the two endpoints and on the serial MIDI connection
+ *                       to the device, with this MIDI plan. Only ctl and
+ *                       wait steps can follow: the traffic continues through
+ *                       them. After the last step the host stops the
+ *                       traffic and prints its results.
  *
  * MS is the time to wait for the handshake of the device, 20 ms if it is
  * not given. lib_xuh cannot stop a transfer: a packet that the device
@@ -29,11 +35,12 @@
 #include <syscall.h>
 #include <xcore/hwtimer.h>
 #include "xuh_host.h"
+#include "midi_link.h"
 
 enum
 {
     AUDIO = 1, MIDISTREAMING = 3,
-    PACKET_MAX = 1024,
+    PACKET_MAX = 1024, CONTROL_MAX = 1024,
     TICKS_PER_MS = 100000,
     DEFAULT_MS = 20,
     DRAIN_MS = 10,
@@ -291,7 +298,7 @@ static void step_control(XUH_Host *host, const char *text)
 {
     unsigned type = number(&text, 16, 0), request = number(&text, 16, 0);
     unsigned value = number(&text, 16, 0), index = number(&text, 16, 0);
-    uint8_t data[64];
+    static uint8_t data[CONTROL_MAX];
     XUH_Status status;
     if (type & XUH_DIR_IN)
     {
@@ -362,10 +369,26 @@ void midi(chanend c_out[2], chanend c_in[2])
         puts("FAIL: cannot claim the endpoints");
         exit(1);
     }
+    int traffic = 0;
     for (int i = 1; i < argc; ++i)
     {
         const char *step = arguments[i];
-        if (!strncmp(step, "out:", 4)) step_out(step + 4);
+        if (traffic && strncmp(step, "wait:", 5) && strncmp(step, "ctl:", 4))
+        {
+            printf("FAIL: the step %s cannot follow a traffic step\n", step);
+            exit(1);
+        }
+        if (!strncmp(step, "traffic:", 8))
+        {
+            if (out_active || in_active || !midi_plan(step + 8) ||
+                midi_start_on(ep_out, ep_in, out->maxPacketSize) != XUH_OK)
+            {
+                puts("FAIL: invalid traffic step");
+                exit(1);
+            }
+            traffic = 1;
+        }
+        else if (!strncmp(step, "out:", 4)) step_out(step + 4);
         else if (!strncmp(step, "in", 2)) step_in(step + 2, DEFAULT_MS);
         else if (!strncmp(step, "drain", 5))
         {
@@ -380,6 +403,7 @@ void midi(chanend c_out[2], chanend c_in[2])
             exit(1);
         }
     }
+    if (traffic) printf("TRAFFIC result %d\n", midi_finish());
     printf("DONE: MIDI %d steps\n", argc > 1 ? argc - 1 : 0);
     exit(0);
 }

@@ -90,14 +90,12 @@ void midi_wire(chanend c_command, streaming chanend c_tx, streaming chanend c_rx
                 }
                 else if (command == WIRE_STOP)
                 {
-                    if (!running || boundary(pattern, sent))
+                    if (boundary(pattern, sent))
                     {
                         running = 0;
-                        c_command <: sent;
                     }
                     else
                     {
-                        /* The reply follows the last byte of the message */
                         stopping = 1;
                     }
                 }
@@ -108,6 +106,8 @@ void midi_wire(chanend c_command, streaming chanend c_tx, streaming chanend c_rx
                     c_command <: first;
                     c_command <: expected;
                     c_command <: got;
+                    c_command <: sent;
+                    c_command <: running;
                 }
                 break;
 
@@ -135,7 +135,6 @@ void midi_wire(chanend c_command, streaming chanend c_tx, streaming chanend c_rx
                 if (stopping && boundary(pattern, sent))
                 {
                     running = stopping = 0;
-                    c_command <: sent;
                 }
                 break;
         }

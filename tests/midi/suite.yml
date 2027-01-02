@@ -20,3 +20,18 @@ images:
   loop_fs:
     variable: XUH_MIDI_LOOP_FS_DEVICE
     flags: [-DMIDI=1, -DMIDI_LOOPBACK=1, -DXUA_USB_BUS_SPEED=1]
+  # MIDI through the serial port at full speed. These builds are for the
+  # traffic step: two MIDI cables connect the MIDI output of each board to
+  # the MIDI input of the other.
+  # USB Audio Class 2.0 at full speed.
+  serial_fs:
+    variable: XUH_MIDI_FS_DEVICE
+    flags: [-DMIDI=1, -DXUA_USB_BUS_SPEED=1]
+  # USB Audio Class 1.0, asynchronous.
+  uac1:
+    variable: XUH_MIDI_UAC1_DEVICE
+    flags: [-DMIDI=1, -DAUDIO_CLASS=1]
+  # USB Audio Class 1.0, synchronous: the configuration 1SMi2o2mxxxxx.
+  uac1_sync:
+    variable: XUH_MIDI_UAC1_SYNC_DEVICE
+    flags: [-DMIDI=1, -DAUDIO_CLASS=1, -DXUA_SYNCMODE=XUA_SYNCMODE_SYNC]
