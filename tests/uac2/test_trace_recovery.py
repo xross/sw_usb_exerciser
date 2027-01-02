@@ -32,6 +32,9 @@ def test_latency_excludes_silence_and_tracks_packets_across_wrap():
     assert result["frames"] == 9
     assert (result["min_us"], result["median_us"], result["max_us"]) == (1000, 1010, 1125)
     assert result["mean_frames"] == 50
+    # The graph of the report: six frames after eight SOFs and three after nine.
+    assert result["spread"] == {8: 6, 9: 3}
+    assert result["series"] == [[8, 8, 9, 75 / 9]]
     with pytest.raises(AssertionError, match="expected"):
         stream.record(10, 600, CAPTURE, second, 75600)
 
@@ -699,6 +702,23 @@ def test_checker_joins_the_transactions_of_a_microframe(tmp_path):
     check = lambda path, transactions=2: check_trace(path, "loopback", [96000], 0.02, channels=32,
                                                      transactions=transactions, monitor=True)
     check(trace("good"))
+    # The report counts the payload of a microframe, not of a transaction,
+    # and gives the start of the first and of the second transaction.
+    from .report import index_trace
+    summary = dict(rates=[96000], seconds=0.02, channels=32, transactions=2)
+    index_trace(trace("good"), tmp_path, summary, None)
+    stream, = summary["streams"]
+    for name, count in (("OUT", played), ("IN", total)):
+        stats = stream["endpoints"][name]
+        assert stats["count"] == 2 * count and stats["sizes"] == {1536: count}
+        assert stats["split"] == {"832 + 704": count} and stream["spread"][name] == {12: count}
+    # Feedback is before OUT in one microframe of eight. Each packet of the
+    # trace is 20 ticks after the last one. The counts have steps of 30 ticks.
+    assert stream["endpoints"]["OUT"]["offsets"] == [[20, 60], [60, 100]]
+    assert stream["spread"]["OUT offset 1"] == {30: 70, 60: 10}
+    assert stream["endpoints"]["FB"]["sizes"] == {4: total // 8} and not stream["endpoints"]["FB"]["split"]
+    assert stream["spread"]["FB"] == {96000: total // 8} and len(stream["series"]) == total
+    assert stream["series"][0][1]["OUT"] == [12, 12, 12, 1]
     # The host must set the map of all the channels.
     with pytest.raises(AssertionError, match="Mixer requests"):
         check(trace("map", mapped=31))

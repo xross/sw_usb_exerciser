@@ -1009,6 +1009,8 @@ They do not use hardware.
    in the last playback transaction and in the first capture transaction,
    a second transaction that is in the next microframe, and a session in
    which the host does not set the capture channel map of each channel.
+   The session report must count the payload of a microframe in all its
+   transactions and give the start of each transaction.
 
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG

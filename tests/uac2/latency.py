@@ -33,6 +33,7 @@ class Latency:
         self.gaps = schedule.gaps if schedule and schedule.sweep and schedule.recovery else {}
         self.by_tick = {}
         self.total_delay = 0
+        self.delays = Counter()  # Frames with each delay.
 
     def send(self, first, count, tick, timestamp):
         self.sent.append((first, first + count, tick, timestamp))
@@ -49,15 +50,19 @@ class Latency:
         # microframe changes the raw time but not this measurement.
         delay = tick - sent_tick
         self.total_delay += delay
+        self.delays[delay] += 1
         bucket = tick // self.step
+        # Each time bin: first microframe, minimum, maximum, sum and count.
         if bucket not in self.bins:
-            self.bins[bucket] = [tick, delay, delay]
+            self.bins[bucket] = [tick, delay, delay, delay, 1]
         else:
             point = self.bins[bucket]
             if delay < point[1]:
                 point[1] = delay
             if delay > point[2]:
                 point[2] = delay
+            point[3] += delay
+            point[4] += 1
         if self.gaps:
             total, count = self.by_tick.get(tick, (0, 0))
             self.by_tick[tick] = total + delay, count + 1
@@ -79,7 +84,9 @@ class Latency:
         result = dict(frames=frames, mean_frames=self.total_delay * self.rate / (8000 * frames),
                       min_us=low / 60, max_us=high / 60,
                       median_us=median(self.elapsed) / 60, peak_to_peak_us=(high - low) / 60,
-                      series=list(self.bins.values()))
+                      spread=dict(self.delays),
+                      series=[[at, least, most, total / count]
+                              for at, least, most, total, count in self.bins.values()])
         if self.gaps:
             baseline = self.window(min(self.gaps) - 80)
             result.update(baseline=baseline, recovery=[])

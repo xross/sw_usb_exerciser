@@ -131,6 +131,30 @@ def index_trace(trace, out, summary, schedule):
     last = {}
     pending_event = None
     step = max(1, microframes(summary["seconds"]) // 320)
+    bins = {}  # The values of each time bin of the current stream.
+    payload = {}  # The microframe and transaction sizes that each data endpoint has now.
+
+    def sample(at, key, value, grain=0.001):
+        """Add a value to its time bin (minimum, maximum, sum and count) and to the counts of each value."""
+        current["spread"].setdefault(key, Counter())[round(round(value / grain) * grain, 3)] += 1
+        bucket = (at - current["start"]) // step
+        if bucket not in bins:
+            bins[bucket] = {}
+            current["series"].append([at, bins[bucket]])
+        point = bins[bucket].setdefault(key, [value, value, 0, 0])
+        point[0] = min(point[0], value)
+        point[1] = max(point[1], value)
+        point[2] += value
+        point[3] += 1
+
+    def complete(label):
+        """Count the payload of one microframe, which can have more than one transaction."""
+        at, sizes = payload.pop(label)
+        stats = current["endpoints"][label]
+        stats["sizes"][sum(sizes)] += 1
+        if len(sizes) > 1:
+            stats["split"][" + ".join(map(str, sizes))] += 1
+        sample(at, label, sum(sizes) / stats["frame"])
 
     def flush():
         if not rows:
@@ -187,6 +211,8 @@ def index_trace(trace, out, summary, schedule):
                         if data[:2] == b"\x01\x0b":  # SET_INTERFACE
                             alternates[data[4]] = data[2]
                             if not any(alternates.values()):
+                                for name in list(payload):
+                                    complete(name)
                                 current = None
                     elif group[-1][1] == NAK:
                         summary["naks"] += 1
@@ -205,21 +231,38 @@ def index_trace(trace, out, summary, schedule):
                     if current is None:
                         rates = summary["rates"]
                         current = dict(start=tick, rate=rates[len(streams)] if len(streams) < len(rates) else 0,
-                                       endpoints={}, gaps=[], series=[])
+                                       endpoints={}, gaps=[], series=[], spread={}, bin=step)
                         streams.append(current)
                         if schedule and schedule.sweep:
                             measurement = GapMeasurements(current, schedule)
                         last.clear()
+                        bins.clear()
                     current["end"] = tick
                     offset = start - sof
-                    stats = current["endpoints"].setdefault(label, dict(count=0, low=offset, high=offset,
-                                                              sizes=Counter(), shortest=None, longest=None))
+                    # Interface 1 is playback and interface 2 is capture.
+                    subslot = FORMATS.get(alternates.get(2 if ep == CAPTURE else 1), FORMATS[1])[0]
+                    # offsets: the range of the start of each transaction of a microframe, in order.
+                    # sizes: the payload of a microframe. split: its transactions, if more than one.
+                    stats = current["endpoints"].setdefault(label, dict(
+                        count=0, offsets=[], sizes=Counter(), split=Counter(), shortest=None, longest=None,
+                        frame=summary.get("channels", CHANNELS) * subslot))
                     stats["count"] += 1
-                    stats["sizes"][len(data)] += 1
-                    stats["low"] = min(stats["low"], offset)
-                    stats["high"] = max(stats["high"], offset)
                     # One more transaction of a high-bandwidth endpoint in this microframe
                     more = ep != FEEDBACK and ep in last and last[ep][0] == tick
+                    if label in payload and not more:
+                        complete(label)
+                    position = 0
+                    if ep == FEEDBACK:
+                        stats["sizes"][len(data)] += 1
+                    else:
+                        sizes = payload.setdefault(label, (tick, []))[1]
+                        position = len(sizes)
+                        sizes.append(len(data))
+                    if position == len(stats["offsets"]):
+                        stats["offsets"].append([offset, offset])
+                    span = stats["offsets"][position]
+                    span[0] = min(span[0], offset)
+                    span[1] = max(span[1], offset)
                     if more:
                         prev = tick - PERIOD[ep]
                     elif ep in last:
@@ -246,17 +289,13 @@ def index_trace(trace, out, summary, schedule):
                     if len(group) != 2 or group[1][1] not in ((DATA0, DATA1, DATA2, MDATA) if high_bandwidth else (DATA0,)):
                         flag = "Missing or invalid data packet" if high_bandwidth else "Missing or invalid DATA0"
                     value = int.from_bytes(data, "little") * 8000 / 65536 if ep == FEEDBACK else len(data)
-                    # Interface 1 is playback and interface 2 is capture.
-                    subslot = FORMATS.get(alternates.get(2 if ep == CAPTURE else 1), FORMATS[1])[0]
-                    text = (f"{value:.3f} Hz" if ep == FEEDBACK else
-                            f"{len(data) / (summary.get('channels', CHANNELS) * subslot):g} PCM frames")
-                    bucket = (tick - current["start"]) // step
-                    if not current["series"] or current["series"][-1][0] != bucket:
-                        current["series"].append([bucket, tick, {}])
-                    series = current["series"][-1][2]
-                    for key, v in [(label, value), (label + " offset", offset / 60)]:
-                        low, high = series.get(key, (v, v))
-                        series[key] = [min(v, low), max(v, high)]
+                    text = f"{value:.3f} Hz" if ep == FEEDBACK else f"{len(data) / stats['frame']:g} PCM frames"
+                    # Each stream has graphs of the feedback value, the frames of a
+                    # microframe and the start of each transaction after SOF. The
+                    # start is in analyser ticks and its counts have steps of 0.5 us.
+                    if ep == FEEDBACK:
+                        sample(tick, label, value)
+                    sample(tick, f"{label} offset {position + 1}", offset, 30)
             else:
                 label, flag = "Other", "Unexpected packet"
             if any(p[3] or p[1] == 0x1e for p in group):
@@ -266,6 +305,8 @@ def index_trace(trace, out, summary, schedule):
             rows.append([tick, start - origin, label, start - sof, len(data), text, flag,
                          [[t - start, PID.get(p, "?"), packet] for t, p, packet, _, _ in group]])
     finally:
+        for name in list(payload):
+            complete(name)
         flush()
 
 

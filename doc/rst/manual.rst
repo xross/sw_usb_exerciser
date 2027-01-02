@@ -463,9 +463,28 @@ or ``XUH_REPORT_DIR``. Archive the whole directory in Jenkins. It contains
 analyser, ``beagle.tsv.gz`` and indexed ``trace/`` blocks. Use a current
 browser with JavaScript and gzip DecompressionStream support. No external
 scripts or network connection are required. Open ``index.html`` from disk.
-Select a chart bar, a gap or the first failure to inspect that microframe.
-Select a transaction for packet bytes and PCM words. The packet diagram
-shows measured token starts and approximate payload widths, not bit stuffing.
+
+Each stream has a table of its endpoints and four graphs on one time axis:
+the audio frames in a microframe, the feedback value, the start of each
+transaction after SOF and the delay from USB OUT to USB IN. A line is the
+mean of each time bin. The band around it goes from the minimum to the
+maximum of the bin. The bars at the right of a graph show how often each
+value occurs in the stream. If a value in a few bins is far from all the
+others, the scale ignores it and a triangle at the top or bottom of the
+graph shows its time. A data endpoint with more than one transaction
+in a microframe has one line for the start of each transaction, and the
+table gives the payload of the microframe and its division into
+transactions. Move the pointer on a graph to read the values of that time
+in all graphs of the stream. Select a point, a gap or the first failure to
+inspect that microframe.
+
+The packet explorer shows one microframe to scale. SOF, control, IN, OUT
+and feedback each have a line, thus all transactions of an endpoint are on
+the same line. Each packet is a block: the token, the data and the
+handshake. The diagram shows the measured start of each packet and a
+length calculated from its bytes, without bit stuffing. Use the zoom
+control for short packets. Select a transaction in the diagram or in the
+table for packet bytes and PCM words.
 
 Set ``XUH_DEVICE_REV`` to identify the device build and loopback path.
 Set ``XUH_ANALOGUE_DEVICE_REV`` for the device build of the analogue check

@@ -12,13 +12,16 @@ section,details.panel{background:white;border:1px solid #dce4ec;border-radius:12
 button,select,summary{cursor:pointer}button:hover{background:#e0f3f6}button:disabled{opacity:.45;cursor:default}
 input[type=number]{width:125px}.tag{font-size:13px;font-weight:700;border:none}.PASS,.planned{background:#d4faec;color:#006750}.FAIL,.bad{background:#ffe6df;color:#972b12}
 .muted,small,th{color:#566b80}table{border-collapse:collapse;width:100%;text-align:left;white-space:nowrap;margin:10px 0}
-td,th{border-bottom:1px solid #e4ebf2;padding:7px 10px;font-size:14px}th{font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+td,th{border-bottom:1px solid #e4ebf2;padding:7px 10px;font-size:14px}th{font-size:12px;letter-spacing:.03em}
 pre,code{font:13px/1.6 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 pre{background:#11283b;color:#ccede8;padding:16px;border-radius:8px}summary{font-weight:600}
-.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:14px;margin:16px 0}
-svg{display:block;width:100%;background:#f4f8fb;border-radius:6px;cursor:crosshair}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(430px,1fr));gap:18px 24px;margin:16px 0}
+.read{display:block;min-height:3.1em}.read i{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 6px}
+svg{display:block;width:100%;background:#f4f8fb;border-radius:6px}svg[data-chart]{cursor:crosshair}
+#packet{max-height:430px;overflow:auto}#diagram text{font:12px system-ui}#diagram g{cursor:pointer}#diagram .chosen rect{stroke:#17293d;stroke-width:2}#diagram .fault rect{stroke:#d43d1a;stroke-width:2}
 .IN{color:#006aba}.OUT{color:#00816e}.FB{color:#964da7}.focus{background:#fff4c6}
-.spacer{flex:1}#rows tr{cursor:pointer}#rows tr:not(.focus):hover{background:#eaf5ff}.timeline{overflow:auto;margin:12px 0}
+.spacer{flex:1}#rows tr{cursor:pointer}#rows tr:not(.focus):hover{background:#eaf5ff}.lanes{display:flex;margin:12px 0}.timeline{overflow:auto;flex:1}
+#names{flex:none;width:66px;font-size:13px;font-weight:600}#names div{height:26px;line-height:26px}#names div:first-child{height:22px;line-height:20px;font-weight:400;color:#566b80}
 @media print{button,input,select,#viewer{display:none}section{break-inside:avoid}body{background:white}}
 </style>
 <header><div><nav><strong>USB EXERCISER</strong> / UAC2 <span class="spacer"></span>@DATE@ <b class="tag @RESULT@">@RESULT@</b></nav>
@@ -31,20 +34,21 @@ svg{display:block;width:100%;background:#f4f8fb;border-radius:6px;cursor:crossha
 <div class="bar"><label>Microframe <input id="tick" type="number" min="0" value="0"></label>
 <label>Time (ms) <input id="time" type="number" min="0" step="any"></label>
 <select id="ep" aria-label="Endpoint"><option value="">All endpoints</option><option>Control</option><option>IN</option><option>OUT</option><option>FB</option><option>SOF</option></select>
-<select id="type" aria-label="Packet type"><option value="">All packets</option><option>SETUP</option><option>DATA0</option><option>DATA1</option><option>NAK</option><option>ACK</option><option>IN</option><option>OUT</option></select>
+<select id="type" aria-label="Packet type"><option value="">All packets</option><option>SETUP</option><option>DATA0</option><option>DATA1</option><option>DATA2</option><option>MDATA</option><option>NAK</option><option>ACK</option><option>IN</option><option>OUT</option></select>
 <label><input id="flags" type="checkbox"> Gaps / errors</label><button id="go">Go</button></div>
 <div class="bar"><strong id="at"></strong><span class="spacer"></span>Zoom <input aria-label="Zoom" id="zoom" type="range" min="1" max="8" value="1"></div>
-<div class="timeline" id="diagram"></div>
+<div class="lanes"><div id="names"></div><div class="timeline" id="diagram"></div></div>
+<pre id="packet" hidden></pre>
 <div class="bar"><button id="prev">← Earlier</button><button id="next">Later →</button><small id="page"></small></div>
 <table><thead><tr><th>Time (ms)</th><th>µframe</th><th>Frame.slot</th><th>SOF + µs</th><th>Endpoint</th><th>Bytes</th><th>Transaction</th><th>Detail</th></tr></thead><tbody id="rows"></tbody></table>
-<small>Choose a row to see the packets and PCM words. Times start at the first captured packet.</small></section>
+<small>Choose a row, or a transaction in the diagram, to see the packets and PCM words. The diagram shows the length of each packet to scale. Times start at the first captured packet.</small></section>
 </main>
 <script>
 "use strict";
 const s=@DATA@;
 const $=id=>document.getElementById(id), esc=x=>String(x).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
 const jump=(tick,label)=>`<button data-tick="${tick}">${esc(label)} ↗</button>`;
-const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8',Delay:'#a15b05'};
+const us=t=>t==null?'—':(t/60).toFixed(3), colors={IN:'#1478c6',OUT:'#008778',FB:'#994fb8',Delay:'#a15b05',Control:'#5b6f82'};
 $('title').textContent=`${s.schedule} · ${s.mode} · ${s.rates.slice(0,9).map(r=>r/1000).join(' → ')}${s.rates.length>9?' → …':''} kHz`;
 $('subtitle').textContent=`${s.rates.length>1?s.rates.length+' streams · ':''}${s.seconds} s per stream · ${s.firmware}`;
 $('build').textContent=JSON.stringify({captured:s.captured,firmware:s.firmware,host:s.revision,images:s.images,toolchain:s.toolchain,adapters:s.adapters},null,2);
@@ -54,19 +58,77 @@ $('overview').innerHTML=`${s.error?`<section class="bad">${esc(s.error)} ${failu
 <span class="spacer"></span><a href="summary.json">JSON</a>${s.host?'<a href="host.log">Host log</a>':''}
 ${s.captureLog?'<a href="beagle.log">Capture log</a>':''}
 ${s.pages.length?'<a href="beagle.tsv.gz">Raw trace ↓</a><a href="#viewer">Explore packets ↓</a>':''}</div>
-<p class="muted">8 channels · ${esc(s.subslots||'32-bit subslots')} · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')}${s.split?' · interfaces '+esc(s.split):''}${s.mixer?' · mixer loop':''} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
+<p class="muted">${s.channels||8} channels${s.transactions>1?` · not more than ${s.transactions} transactions of a data endpoint in a microframe`:''}${s.monitor?' · loop in the mixer of the device':''} · ${esc(s.subslots||'32-bit subslots')} · ${esc(s.schedule)} · prime ${s.prime||0} µframes · seed ${s.seed} · jitter ±${s.jitter} µs · omit ${esc(s.skip||'none')}${s.split?' · interfaces '+esc(s.split):''}${s.mixer?' · mixer loop':''} · ${s.recovery?(s.end?'recovery, no limit at the end of the stream':'bounded recovery'):'strict'}</p>
 ${(s.issues||[]).slice(0,10).map(([t,x])=>jump(t,`${t}: ${x}`)).join(' ')}</section>`;
 $('enum').hidden=$('viewer').hidden=!s.pages.length;
 $('descriptors').innerHTML=`<p>${(s.descriptors||[]).map(esc).join('<br>')}</p>`+(s.controls||[]).map(([t,x])=>`<p>${jump(t,t)} ${esc(x)}</p>`).join('');
-function chart(series,key,unit){
- const points=series.filter(p=>p[2][key]), values=points.flatMap(p=>p[2][key]);
- if(!points.length)return '';
- const min=Math.min(...values),max=Math.max(...values),y=v=>max===min?37:70-(v-min)*65/(max-min);
- return `<div><b>${key}</b> <small>${+min.toFixed(3)} – ${+max.toFixed(3)} ${unit}</small>
- <svg viewBox="0 0 330 76" aria-label="${key} over time">${points.map(([i,t,o])=>{
- const [a,b]=o[key],x=3+324*i/series.length;
- return `<path data-tick="${t}" d="M${x} ${y(b)-1}V${y(a)+1}" stroke="${colors[key.split(' ')[0]]}" stroke-width="1.6"><title>µframe ${t}: ${a.toFixed(3)}–${b.toFixed(3)} ${unit}</title></path>`}).join('')}</svg></div>`;
+const nice=v=>{const p=10**Math.floor(Math.log10(v)),m=v/p;return (m<1.5?1:m<3.5?2:m<7.5?5:10)*p};
+const places=step=>Math.max(0,-Math.floor(Math.log10(step)+1e-9));
+const charts=[];
+// A graph of one stream. Each line is the mean of each time bin, on a band
+// from the minimum to the maximum of the bin. A line is [name, colour,
+// points, dashes, spread] and a point is [microframe, minimum, maximum,
+// mean]. The spread is [value, count] for each value of the stream: the
+// bars at the right show how often each value occurs.
+function chart(title,unit,stream,lines,nominal,note=''){
+ lines=lines.filter(l=>l[2].length);
+ if(!lines.length)return '';
+ const W=600,H=176,L=62,column=17,R=14+lines.length*column,T=10,B=24,{start,end}=stream,span=Math.max(1,end-start),all=lines.flatMap(l=>l[2]);
+ const lows=all.map(p=>p[1]).sort((a,b)=>a-b),highs=all.map(p=>p[2]).sort((a,b)=>a-b),few=Math.ceil(all.length/100);
+ let lo=lows[0],hi=highs.at(-1);
+ // A value in a few time bins that is far from all the others must not hide
+ // them. The scale is then for 98 % of the bins, and a triangle at the top or
+ // bottom shows each bin with a value that is off the scale.
+ const lo2=lows[Math.min(few,lows.length-1)],hi2=highs[Math.max(0,highs.length-1-few)];
+ if(hi2>lo2&&hi2-lo2<(hi-lo)/4){lo=lo2;hi=hi2}
+ if(nominal!=null){lo=Math.min(lo,nominal);hi=Math.max(hi,nominal)}
+ const pad=(hi-lo)*.1||Math.abs(hi)*1e-5||1;
+ lo-=pad;hi+=pad;
+ const x=t=>+(L+(W-L-R)*(t-start)/span).toFixed(1),y=v=>+(T+(H-T-B)*(hi-v)/(hi-lo)).toFixed(1);
+ const ys=nice((hi-lo)/4),xs=nice(span/8000/5),f=v=>+v.toFixed(Math.min(3,places(ys)+2));
+ let grid='';
+ for(let v=Math.ceil(lo/ys)*ys;v<=hi;v+=ys)grid+=`<path d="M${L} ${y(v)}H${W-R}" stroke="#dbe5ec"/><text x="${L-6}" y="${y(v)+4}" text-anchor="end">${v.toFixed(places(ys))}</text>`;
+ for(let v=0;v<=span/8000+1e-9;v+=xs)grid+=`<path d="M${x(start+v*8000)} ${H-B}v4" stroke="#8da2b3"/><text x="${x(start+v*8000)}" y="${H-6}" text-anchor="middle">${v.toFixed(places(xs))}${v+xs>span/8000+1e-9?' s':''}</text>`;
+ if(nominal!=null)grid+=`<path d="M${L} ${y(nominal)}H${W-R}" stroke="#17293d" stroke-dasharray="2 4"/>`;
+ const marks=stream.marks.map(([t,planned,text])=>`<path d="M${x(t)} ${H-B}v-8" stroke="${planned?'#8496a6':'#d43d1a'}" stroke-width="2"><title>µframe ${t}: ${esc(text)}</title></path>`).join('');
+ const body=lines.map(([name,colour,points,dash])=>{
+  const path=i=>points.map(p=>`${x(p[0])} ${y(p[i])}`);
+  return `<path d="M${path(2).concat(path(1).reverse()).join('L')}Z" fill="${colour}" fill-opacity=".04" stroke="${colour}" stroke-opacity=".45" stroke-width=".8"/>
+  <path d="M${path(3).join('L')}" fill="none" stroke="${colour}" stroke-width="1.6" stroke-linejoin="round"${dash?' stroke-dasharray="6 3"':''}/>
+  ${points.length<3?points.map(p=>`<circle cx="${x(p[0])}" cy="${y(p[3])}" r="2.5" fill="${colour}"/>`).join(''):''}`}).join('');
+ const off=lines.map(([name,colour,points])=>points.map(p=>(p[2]>hi?`<path d="M${x(p[0])} ${T}l-4 7h8z" fill="${colour}"/>`:'')+(p[1]<lo?`<path d="M${x(p[0])} ${H-B}l-4 -7h8z" fill="${colour}"/>`:'')).join('')).join('');
+ const key=([name,colour])=>`<i style="background:${colour}"></i>${name}`,range=(a,b)=>f(a)===f(b)?'':` (${f(a)} – ${f(b)})`;
+ const summary=lines.map(l=>`${key(l)} ${f(l[2].reduce((a,p)=>a+p[3],0)/l[2].length)}${range(Math.min(...l[2].map(p=>p[1])),Math.max(...l[2].map(p=>p[2])))}`).join(' ')+` ${unit}${note}`;
+ const bars=lines.map(([name,colour,,,spread],j)=>{
+  const most=Math.max(...spread.map(v=>v[1])),total=spread.reduce((a,v)=>a+v[1],0);
+  return spread.map(([v,n])=>`<rect x="${W-R+8+j*column}" y="${y(v)-1.5}" width="${Math.max(1,n/most*(column-3)).toFixed(1)}" height="3" fill="${colour}"><title>${name} ${f(v)} ${unit}: ${(100*n/total).toFixed(n<total/100?2:1)} % of ${total.toLocaleString()}</title></rect>`).join('')}).join('');
+ charts.push({W,L,R,start,span,lines,unit,f,key,range,summary});
+ return `<div class="chart"><b>${title}</b><small class="read">${summary}</small>
+ <svg viewBox="0 0 ${W} ${H}" data-chart="${charts.length-1}" font-size="11" fill="#566b80"><clipPath id="plot${charts.length}"><rect x="${L}" y="${T}" width="${W-L-R}" height="${H-T-B}"/></clipPath>${grid}<g clip-path="url(#plot${charts.length})">${body}</g>${off}${marks}<path d="M${W-R+4} ${T}V${H-B}" stroke="#c9d6e0"/>${bars}<path class="cursor" d="M0 ${T}V${H-B}" stroke="#17293d" visibility="hidden"/></svg></div>`;
 }
+// The pointer shows the values of one time bin in all graphs of the stream.
+let pointed=null;
+function point(section,tick){
+ for(const svg of section.querySelectorAll('svg[data-chart]')){
+  const c=charts[svg.dataset.chart],line=svg.querySelector('.cursor'),read=svg.parentNode.querySelector('.read');
+  line.setAttribute('visibility',tick==null?'hidden':'visible');
+  if(tick==null){read.innerHTML=c.summary;delete svg.dataset.tick;continue}
+  line.setAttribute('transform',`translate(${c.L+(c.W-c.L-c.R)*(tick-c.start)/c.span})`);
+  svg.dataset.tick=tick;
+  read.innerHTML=`${((tick-c.start)/8000).toFixed(3)} s · µframe ${tick} · `+c.lines.map(l=>{
+   const p=l[2].findLast(p=>p[0]<=tick)||l[2][0];
+   return `${c.key(l)} ${c.f(p[3])}${c.range(p[1],p[2])}`}).join(' ')+` ${c.unit}`;
+ }
+}
+document.addEventListener('mousemove',e=>{
+ const svg=e.target.closest?.('svg[data-chart]'),section=svg?.closest('section');
+ if(pointed&&pointed!==section)point(pointed,null);
+ pointed=section;
+ if(!svg)return;
+ const c=charts[svg.dataset.chart],box=svg.getBoundingClientRect();
+ const part=((e.clientX-box.left)*c.W/box.width-c.L)/(c.W-c.L-c.R);
+ point(section,Math.round(c.start+Math.min(1,Math.max(0,part))*c.span));
+});
 const results=(s.host||'').split(/^Stream \d+:/m).slice(1);
 function sweepTable(cases,ep){
  if(!cases)return '';
@@ -85,48 +147,94 @@ function sweepTable(cases,ep){
 }
 function latency(m,start){
  if(!m)return '';
- const series=m.series.map(([t,lo,hi],i)=>[i,start+t,{Delay:[lo*125,hi*125]}]);
  const limit=s.latencyLimit;
  const failed=g=>limit!=null&&(Math.abs(g.drift)>limit||Math.abs(g.after-g.before)>limit);
  return `<h3>USB OUT to USB IN · ${m.frames.toLocaleString()} matched frames</h3>
- <p>Token time (µs): min ${m.min_us.toFixed(2)} · median ${m.median_us.toFixed(2)} · max ${m.max_us.toFixed(2)} · peak-to-peak ${m.peak_to_peak_us.toFixed(2)}</p>
- <div class="charts">${chart(series,'Delay','µs')}</div>
- <small>SOF to SOF · mean ${m.mean_frames.toFixed(2)} audio frames · excludes token position within a microframe. Select a bar to inspect the capture.</small>
+ <p>Token time (µs): min ${m.min_us.toFixed(2)} · median ${m.median_us.toFixed(2)} · max ${m.max_us.toFixed(2)} · peak-to-peak ${m.peak_to_peak_us.toFixed(2)}<br>
+ <small>The graph of the delay counts the SOFs between the two tokens: mean ${m.mean_frames.toFixed(2)} audio frames. It does not include the position of a token in its microframe.</small></p>
  ${m.recovery?`<details><summary>Delay after ${m.recovery.length} gaps · baseline ${m.baseline.toFixed(2)} frames · ${limit==null?'measurement only':`tolerance ${limit} frames · ${m.recovery.filter(failed).length} outside limit`}</summary>
  <table><tr><th>Missed</th><th>Gap start</th><th>Before (frames)</th><th>After</th><th>Change</th><th>From baseline</th></tr>
  ${m.recovery.map(g=>`<tr class="${failed(g)?'bad':''}"><td>${g.missed}</td><td>${jump(start+g.at,start+g.at)}</td><td>${g.before.toFixed(2)}</td><td>${g.after.toFixed(2)}</td><td>${(g.after-g.before).toFixed(2)}</td><td>${g.drift.toFixed(2)}</td></tr>`).join('')}</table></details>`:''}`;
 }
 $('streams').innerHTML=s.streams.map((stream,i)=>{
- const {rate,endpoints,start,end,series,gaps}=stream;
+ const {rate,endpoints,start,end,series,gaps}=stream,m=s.latency?.[i];
  const stats=(results[i]||'').split('\n').filter(line=>/Loopback|Recovery|mismatch|invalid IN/.test(line));
+ const split=Object.values(endpoints).some(d=>Object.keys(d.split).length);
+ stream.marks=gaps.map(([t,x])=>[t,x.startsWith('Planned'),x]);
+ if(failure!=null&&failure>=start&&failure<=end)stream.marks.push([failure,false,'First failure']);
+ // The values of a line and the number of times that each value occurs. The start of a transaction is in analyser ticks.
+ const pick=(key,unit=1)=>series.filter(p=>p[1][key]).map(([t,o])=>[t,o[key][0]/unit,o[key][1]/unit,o[key][2]/o[key][3]/unit]);
+ const fb=pick('FB'),ppm=(fb.reduce((a,p)=>a+p[3],0)/fb.length/rate-1)*1e6;
+ const spread=(key,unit=1)=>Object.entries(stream.spread[key]||{}).map(([v,n])=>[v/unit,n]);
+ const starts=['IN','OUT','FB'].flatMap(k=>[1,2,3].map(n=>[n>1?`${k} ${n}`:k,colors[k],pick(`${k} offset ${n}`,60),n>1,spread(`${k} offset ${n}`,60)]));
  return `<section><div class="bar"><h2>${i+1} / ${rate.toLocaleString()} Hz</h2><span class="spacer"></span>${jump(start,`µframes ${start}–${end}`)}</div>
- <table><tr><th>EP</th><th>Transactions</th><th>SOF offset (µs)</th><th>Interval (µs)</th><th>Payload B × count</th></tr>
- ${Object.entries(endpoints).map(([name,d])=>`<tr><td class="${name}"><b>${name}</b></td><td>${d.count.toLocaleString()}</td><td>${us(d.low)} – ${us(d.high)}</td><td>${us(d.shortest)} – ${us(d.longest)}</td><td>${Object.entries(d.sizes).map(([k,v])=>`${k} × ${v}`).join(' · ')}</td></tr>`).join('')}</table>
+ <table><tr><th>EP</th><th>Transactions</th><th>Start after SOF (µs)</th><th>Interval (µs)</th><th>Payload of a microframe × count</th>${split?'<th>Transactions of a microframe × count</th>':''}</tr>
+ ${['IN','OUT','FB'].filter(k=>endpoints[k]).map(name=>[name,endpoints[name]]).map(([name,d])=>`<tr><td class="${name}"><b>${name}</b></td><td>${d.count.toLocaleString()}</td><td>${d.offsets.map(([a,b])=>`${us(a)} – ${us(b)}`).join('<br>')}</td><td>${us(d.shortest)} – ${us(d.longest)}</td>
+ <td>${Object.entries(d.sizes).map(([k,v])=>`${k} B${name==='FB'?'':` (${+(k/d.frame).toFixed(2)} frames)`} × ${v.toLocaleString()}`).join('<br>')}</td>${split?`<td>${Object.entries(d.split).map(([k,v])=>`${k} B × ${v.toLocaleString()}`).join('<br>')||'—'}</td>`:''}</tr>`).join('')}</table>
  ${stream.sweep?sweepTable(stream.sweep,stream.sweepEndpoint||'IN'):gaps.slice(0,10).map(([t,x])=>jump(t,x)).join(' ')}
  <div>${stats.map(esc).join('<br>')}</div>
- <div class="charts">${['IN','OUT','FB'].map(k=>chart(series,k,k==='FB'?'Hz':'B')).join('')}${['IN','OUT','FB'].map(k=>chart(series,k+' offset','µs')).join('')}</div>
- <small>Range per time bin · select a bar to open its microframe</small>
- ${latency(s.latency?.[i],start)}</section>`}).join('');
-let page=0,rows=[],filtered=[],cursor=0,target=0,busy=false;
-function diagram(tick){
+ <div class="charts">${chart('Audio frames in a microframe','frames',stream,['IN','OUT'].map(k=>[k,colors[k],pick(k),0,spread(k)]),rate/8000)}
+ ${chart('Feedback','Hz',stream,[['FB',colors.FB,fb,0,spread('FB')]],rate,` · ${ppm<0?'−':'+'}${Math.abs(ppm).toFixed(1)} ppm from ${rate.toLocaleString()} Hz`)}
+ ${chart('Start of each transaction after SOF','µs',stream,starts)}
+ ${m?chart('USB OUT to USB IN delay','µs',stream,[['Delay',colors.Delay,m.series.map(([t,lo,hi,mean])=>[start+t,lo*125,hi*125,mean*125]),0,Object.entries(m.spread).map(([v,n])=>[v*125,n])]]):''}</div>
+ <small>Each line is the mean of each time bin of ${stream.bin} microframes, on a band from the minimum to the maximum of the bin. The bars at the right show how often each value occurs in the stream. A dotted line is the nominal value. A triangle at the top or bottom of a graph is a value that is off the scale: the scale ignores a value in a few bins that is far from all the others. A mark on the time axis is a gap: grey if the schedule has it, red if not. Select a point to open its microframe.</small>
+ ${latency(m,start)}</section>`}).join('');
+const LANES=['SOF','Control','IN','OUT','FB'],ink=document.createElement('canvas').getContext('2d');
+ink.font='12px system-ui';
+const shade={SOF:'#33475b',SETUP:'#33475b',IN:'#33475b',OUT:'#33475b',ACK:'#4c9a6a',NAK:'#d08a00',STALL:'#d43d1a'};
+let page=0,rows=[],filtered=[],cursor=0,target=0,busy=false,chosen=null,panel=false;
+// The end of the last packet of a transaction, in analyser ticks after SOF.
+// A packet has its bytes, 32 bits of SYNC and 8 bits of EOP. One byte is one tick.
+const finish=r=>{const p=r[7].at(-1);return r[3]+p[0]+p[2].length/2+5};
+// One microframe to scale. Each endpoint has its own line and each packet
+// of a transaction is a block: the token, the data and the handshake.
+function diagram(tick,pick){
  target=tick;
  $('tick').value=tick;
  for(const tr of $('rows').querySelectorAll('tr[data-frame]')){
    tr.classList.toggle('focus',Number(tr.dataset.frame)===tick);
  }
  const items=rows.filter(r=>r[0]===tick);
- $('at').textContent=`Microframe ${tick} · 125 µs`;
- $('diagram').innerHTML=`<svg style="min-width:${860*+$('zoom').value}px" viewBox="0 0 1000 94">
- ${Array.from({length:11},(_,i)=>`<path d="M${20+i*96} 20v70" stroke="#c4d6e2"/><text x="${20+i*96}" y="15" text-anchor="middle" font-size="12">${i*12.5}</text>`).join('')}
- ${items.map((r,i)=>{const x=20+r[3]*.128,y=25+(i%4)*16;return `<rect x="${x}" y="${y}" width="${Math.max(3,r[4]*.128)}" height="11" fill="${colors[r[2]]||'#678'}"/><text x="${x+5+r[4]*.128}" y="${y+10}" font-size="12">${r[2]} ${us(r[3])}</text>`}).join('')}</svg>`;
+ if(pick!==undefined)chosen=pick;
+ if(!items.includes(chosen))chosen=null;
+ const names=LANES.concat([...new Set(items.map(r=>r[2]))].filter(n=>!LANES.includes(n)));
+ const W=Math.max(640,$('diagram').clientWidth)*$('zoom').value,k=(W-28)/7500,X=t=>+(14+t*k).toFixed(1),top=22,lane=26,H=top+names.length*lane;
+ const step=[.25,.5,1,2.5,5,12.5].find(v=>v*60*k>=64)||25;
+ let grid=names.map((n,i)=>`<path d="M0 ${top+i*lane}H${W}" stroke="#dfe8ef"/>`).join('');
+ for(let v=0;v<=125;v+=step)grid+=`<path d="M${X(v*60)} ${top}V${H}" stroke="#d3e0ea"/><text x="${X(v*60)}" y="15" text-anchor="middle" fill="#566b80">${+v.toFixed(2)}</text>`;
+ const wide=t=>ink.measureText(t).width;
+ const blocks=items.map((r,i)=>{
+  const y=top+names.indexOf(r[2])*lane+5,data=r[7].find(p=>p[1].includes('DATA'));
+  const next=items.find((o,j)=>j>i&&o[2]===r[2]),room=(next?X(next[3]):W)-X(finish(r))-10;
+  // The PID and size go in the data packet if it is wide enough. The other
+  // text goes after the transaction if it does not cover the next one.
+  const size=data?`${data[1]} ${r[4]} B`:'',within=data&&wide(size)<=(data[2].length/2+5)*k-10;
+  const more=[within?'':size,r[2]==='SOF'?`frame ${Math.floor(tick/8)%2048}.${tick%8}`:r[5],r[6]].filter(Boolean);
+  const after=[more.join(' · '),more[0]||''].find(t=>wide(t)<=room)||'';
+  const text=(within?`<text x="${X(r[3]+data[0])+5}" y="${y+12}" fill="white">${size}</text>`:'')+`<text x="${X(finish(r))+5}" y="${y+12}">${esc(after)}</text>`;
+  const rects=r[7].map(p=>`<rect x="${X(r[3]+p[0])}" y="${y}" width="${Math.max(2,(p[2].length/2+5)*k).toFixed(1)}" height="16" rx="2" fill="${p[1].includes('DATA')?colors[r[2]]||'#5b6f82':shade[p[1]]||'#5b6f82'}"/>`).join('');
+  return `<g data-i="${i}" class="${r===chosen?'chosen':''} ${r[6]&&!r[6].startsWith('Planned')?'fault':''}"><title>${esc(`${r[2]} · ${r[7].map(p=>p[1]).join(' → ')} · ${r[4]} B · ${us(r[3])} to ${us(finish(r))} µs after SOF${r[5]?' · '+r[5]:''}${r[6]?' · '+r[6]:''}`)}</title>${rects}${text}</g>`;
+ }).join('');
+ $('at').textContent=`Microframe ${tick} · frame ${Math.floor(tick/8)%2048}.${tick%8} · ${items.filter(r=>r[2]!=='SOF').length} transactions${items.length?` · the last packet ends ${us(Math.max(...items.map(finish)))} µs after SOF`:''}`;
+ $('names').innerHTML='<div>µs</div>'+names.map(n=>`<div class="${n}">${n}</div>`).join('');
+ $('diagram').innerHTML=`<svg width="${W}" height="${H}" style="width:${W}px" viewBox="0 0 ${W} ${H}">${grid}${blocks}</svg>`;
+ $('packet').hidden=!(chosen&&panel);
+ if(chosen&&panel)$('packet').textContent=detail(chosen);
 }
 function detail(r){
  const lines=r[7].map(([t,k,h])=>`+${us(t)} µs  ${k}\n${h.match(/.{1,32}/g).map(x=>x.match(/../g).join(' ')).join('\n')}`);
- if(['IN','OUT'].includes(r[2])&&r[4]){
- const size=r[4]/parseInt(r[5])/8,bytes=[2,3].includes(size)?size:4;
- const data=r[7][1][2].slice(2,-4).match(new RegExp(`.{${bytes*2}}`,'g'))||[];
- lines.push(`PCM · little-endian ${bytes===4?'words':bytes+'-byte samples'} · channels 1–8`);
- for(let i=0;i<data.length;i+=8)lines.push(data.slice(i,i+8).map(x=>x.match(/../g).reverse().join('')).join('  '));
+ const data=r[7].find(p=>p[1].includes('DATA'));
+ if(['IN','OUT'].includes(r[2])&&r[4]&&data){
+  const n=s.channels||8,size=r[4]/parseFloat(r[5])/n,bytes=[2,3].includes(size)?size:4;
+  // An earlier transaction of this endpoint in the microframe can end in the middle of a frame.
+  const before=rows.filter(o=>o[0]===r[0]&&o[2]===r[2]&&o[1]<r[1]).reduce((a,o)=>a+o[4],0)/bytes;
+  const words=data[2].slice(2,-4).match(new RegExp(`.{${bytes*2}}`,'g'))||[],out=[];
+  for(let i=0;i<words.length;){
+   const ch=(before+i)%n,count=Math.min(8-ch%8,n-ch,words.length-i);
+   out.push(`${!ch&&n>8&&out.length?'\n':''}${n>8?`ch ${String(ch+1).padStart(2)}   `:''}${words.slice(i,i+count).map(x=>x.match(/../g).reverse().join('')).join('  ')}`);
+   i+=count;
+  }
+  lines.push(`PCM · little-endian ${bytes===4?'words':bytes+'-byte samples'} · ${n} channels in a frame\n${out.join('\n')}`);
  }
  return lines.join('\n\n');
 }
@@ -134,7 +242,7 @@ function draw(){
  const part=filtered.slice(cursor,cursor+80);
  $('rows').innerHTML=part.map(([t,time,ep,offset,size,text,flag,packets])=>`<tr data-frame="${t}" class="${flag?flag.startsWith('Planned')?'planned':'bad':t===failure?'bad':''}"><td>${(time/60000).toFixed(6)}</td><td>${t}</td><td>${Math.floor(t/8)%2048}.${t%8}</td><td>${us(offset)}</td><td class="${ep}">${ep}</td><td>${size}</td><td>${packets.map(p=>p[1]).join(' → ')}</td><td>${esc(flag||text)}</td></tr>`).join('');
  Array.from($('rows').children).forEach((tr,i)=>tr.onclick=()=>{
-   diagram(part[i][0]);
+   panel=false;diagram(part[i][0],part[i]);
    if(tr.nextSibling?.classList.contains('detail'))return tr.nextSibling.remove();
    tr.insertAdjacentHTML('afterend',`<tr class="detail"><td colspan="8"><pre>${esc(detail(part[i]))}</pre></td></tr>`);
  });
@@ -179,6 +287,14 @@ $('go').onclick=()=> $('time').value?go(+$('time').value*60000,true):go(+$('tick
 $('tick').oninput=()=>{$('time').value=''};
 for(const id of ['ep','flags','type'])$(id).onchange=$('go').onclick;
 $('zoom').oninput=()=>diagram(target);
+window.addEventListener('resize',()=>diagram(target));
+// Select a transaction in the diagram to see its packets. Select it again to close them.
+$('diagram').onclick=e=>{
+ const g=e.target.closest('g[data-i]');
+ if(!g)return;
+ const r=rows.filter(r=>r[0]===target)[g.dataset.i];
+ panel=true;diagram(target,r===chosen?null:r);
+};
 $('next').onclick=()=>{if(cursor+80>=filtered.length)load(page+1,1,0);else{cursor+=80;draw()}};
 $('prev').onclick=()=>{if(!cursor)load(page-1,-1,0);else{cursor=Math.max(0,cursor-80);draw()}};
 document.addEventListener('click',e=>{
