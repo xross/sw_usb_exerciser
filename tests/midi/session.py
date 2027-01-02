@@ -15,6 +15,9 @@ BUILDS = {
     "serial": ("XUH_MIDI_DEVICE_XE", "XUH_MIDI_DEVICE_REV"),
     "loop": ("XUH_MIDI_LOOP_DEVICE_XE", "XUH_MIDI_LOOP_DEVICE_REV"),
     "loop_fs": ("XUH_MIDI_LOOP_FS_DEVICE_XE", "XUH_MIDI_LOOP_FS_DEVICE_REV"),
+    "serial_fs": ("XUH_MIDI_FS_DEVICE_XE", "XUH_MIDI_FS_DEVICE_REV"),
+    "uac1": ("XUH_MIDI_UAC1_DEVICE_XE", "XUH_MIDI_UAC1_DEVICE_REV"),
+    "uac1_sync": ("XUH_MIDI_UAC1_SYNC_DEVICE_XE", "XUH_MIDI_UAC1_SYNC_DEVICE_REV"),
 }
 
 Result = namedtuple("Result", "lines speed out_address in_address out_size in_size bus")
@@ -53,7 +56,8 @@ def run(tmp_path, build, steps, verdict=None, timeout=60):
         assert ends, "The host did not find the MIDI endpoints"
         speed = re.search(r"speed (high|full)", log)[1]
         out_address, in_address = int(ends[1], 16), int(ends[3], 16)
-        lines = [line for line in log.splitlines() if line.startswith(("OUT ", "IN ", "ECHO ", "CTL ", "WAIT "))]
+        lines = [line for line in log.splitlines()
+                 if line.startswith(("OUT ", "IN ", "ECHO ", "CTL ", "WAIT ", "MIDI ", "TRAFFIC "))]
         found["result"] = Result(lines, speed, out_address, in_address, int(ends[2]), int(ends[4]),
                                  bulk(trace, out_address, in_address))
 
