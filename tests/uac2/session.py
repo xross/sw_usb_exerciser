@@ -5,7 +5,7 @@ import re
 
 from common.session import run_pair
 from .latency import check_recovery
-from .midi import MidiTraffic
+from .midi import PATTERNS, MidiTraffic
 from .report import BUILDS, configuration, publish
 from .trace import FORMATS, Schedule, check_trace, microframes
 
@@ -31,7 +31,11 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
     ``controls`` is a list of ``trace.Control``: volume and mute requests that
     the host sends in the stream, in the order of their microframes.
     With ``midi`` the host application also has MIDI traffic in the two
-    directions, from before the first stream to after the last one.
+    directions, from before the first stream to after the last one. It can
+    be a dictionary with values of the MIDI plan of midi_link.h:
+    ``out_events``, ``out_period``, ``in_period``, ``hold`` (the time in ms
+    at which the host stops its MIDI IN tokens, and for how many ms) and
+    ``pattern``.
     """
     assert 1 <= len(rates) <= 32 and 1 <= repeat and len(rates) * repeat <= 1024 and 0.1 <= seconds <= 600
     assert set(rates) <= {16000, 32000, 44100, 48000, 88200, 96000, 176400, 192000}
@@ -63,13 +67,26 @@ def run(tmp_path, mode, rates, seconds=2, order=None, jitter=0, skip=None, seed=
         "Control requests require a schedule and one loopback stream in the default format")
     assert not controls or [c.at for c in controls] == sorted(c.at for c in controls)
     arguments = [ms, repeat, *(["mixer"] if mixer else []), *args, *base, *(c.argument() for c in controls or [])]
+    traffic = None
+    if midi:
+        plan = dict(out_events=1, out_period=9, in_period=11, hold=(0, 0), pattern="notes")
+        if midi is not True:
+            assert midi.keys() <= plan.keys(), midi
+            plan.update(midi)
+        hold_at, hold_length = plan["hold"]
+        arguments.append(f"midi={plan['out_events']}:{plan['out_period']}:{plan['in_period']}:{hold_at}:"
+                         f"{hold_length}:{PATTERNS[plan['pattern']]}")
+        # The serial input of the device has 1010 messages in each second.
+        traffic = MidiTraffic(pattern=plan["pattern"], out_events=plan["out_events"],
+                              max_lost=hold_length + hold_length // 64 + 2 if hold_length else 0)
+        # The device sends the bytes that it has after the last stream.
+        timeout += 4
 
     root = Path(os.getenv("XUH_REPORT_DIR", "reports"))
     config = configuration(rates, seconds, mode, order, jitter, seed, skip, (host_xe, device_xe), split,
                            formats, build, mixer, channels)
     trace = tmp_path / "beagle.tsv"
     error = None
-    traffic = MidiTraffic() if midi else None
     try:
         try:
             run_pair(tmp_path, host_xe, device_xe, arguments, marker, timeout,

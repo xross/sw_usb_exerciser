@@ -800,6 +800,16 @@ void exercise(chanend c_out[2], chanend c_in[3])
         ++argv;
         --argc;
     }
+#ifdef UAC2_MIDI
+    /* The last argument can be midi=E:P:Q:H:L:W. See midi_link.h. */
+    if (argc > 3 && !strncmp(argv[argc - 1], "midi=", 5)) {
+        if (!midi_plan(argv[argc - 1] + 5)) {
+            puts("FAIL: invalid MIDI plan");
+            exit(1);
+        }
+        --argc;
+    }
+#endif
     /* After the sample rates: set=AT:UNIT:SELECTOR:CHANNEL:VALUE for each
      * SET CUR request of a stream, in the order of AT. */
     const int all = argc;

@@ -685,3 +685,73 @@ def test_midi_check_requires_each_event_one_time_and_in_sequence():
     m.out(midi_data(0xc3, out(0)), ack, 600, "SOF", True)
     with pytest.raises(AssertionError, match="0 from the device"):
         m.finish()
+
+
+@spec("S_CHK_MIDI")
+def test_midi_check_of_absent_events_packets_and_table():
+    from .midi import MESSAGE_EVENTS, MidiTraffic, event
+
+    ack = b"\xd2"
+    into = lambda k: event(8, 0x80, k)
+
+    def traffic(*packets, max_lost=3):
+        m = MidiTraffic(max_lost=max_lost)
+        for i, events in enumerate(packets):
+            m.into(midi_data(0x4b if i % 2 else 0xc3, *(into(k) for k in events)), ack, 600, "SOF", True)
+        return m
+
+    m = traffic([0, 1], [5, 6])
+    assert (m.received, m.lost, m.gaps, m.next) == (4, 3, 1, 7)
+    with pytest.raises(AssertionError, match="MIDI IN event 2"):
+        traffic([0, 1], [6])  # One more than the number.
+    with pytest.raises(AssertionError, match="second position"):
+        traffic([0, 1], [3], [5])
+    with pytest.raises(AssertionError, match="MIDI IN event 4"):
+        traffic([0, 1], [3], [2])
+    with pytest.raises(AssertionError, match="MIDI IN event 2"):
+        traffic([0, 1], [3], max_lost=0)
+
+    m = MidiTraffic(pattern="messages", out_events=5)
+    table = MESSAGE_EVENTS * 2
+    m.out(midi_data(0xc3, *table[:5]), ack, 600, "SOF", True)
+    m.out(midi_data(0x4b, *table[5:10]), ack, 600, "SOF", True)
+    m.into(midi_data(0xc3, *table[:50]), ack, 600, "SOF", True)
+    assert (m.sent, m.received) == (10, 50)
+    with pytest.raises(AssertionError, match="MIDI OUT packet of 4 bytes"):
+        m.out(midi_data(0xc3, table[10]), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI OUT event 11"):
+        m.out(midi_data(0x4b, table[10], *table[12:16]), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN event 50"):
+        m.into(midi_data(0x4b, table[51]), ack, 600, "SOF", True)
+
+    m = MidiTraffic(pattern="dense")
+    m.into(midi_data(0xc3, *(bytes([0x0d, 0xd0, k & 127, 0]) for k in range(100))), ack, 600, "SOF", True)
+    m.into(midi_data(0x4b, *(bytes([0x0d, 0xd0, k & 127, 0]) for k in range(100, 130))), ack, 600, "SOF", True)
+    with pytest.raises(AssertionError, match="MIDI IN event 130"):
+        m.into(midi_data(0xc3, bytes([0x0d, 0xd0, 3, 0])), ack, 600, "SOF", True)
+
+
+@spec("S_CHK_MIDI_TABLE")
+def test_midi_conversion_and_tables():
+    from .midi import HEADER, MESSAGE_EVENTS, bytes_from_events, events_from_bytes, tables_header
+
+    examples = {
+        "903c40": ["09903c40"], "803c00": ["08803c00"], "a10203": ["0aa10203"], "b20740": ["0bb20740"],
+        "c305": ["0cc30500"], "d406": ["0dd40600"], "e50040": ["0ee50040"],
+        "f123": ["02f12300"], "f21122": ["03f21122"], "f305": ["02f30500"], "f6": ["05f60000"],
+        "f8": ["0ff80000"], "fe": ["0ffe0000"],
+        "f0f7": ["06f0f700"], "f001f7": ["07f001f7"], "f00102f7": ["04f00102", "05f70000"],
+        "f0010203f7": ["04f00102", "0603f700"], "f001020304f7": ["04f00102", "070304f7"],
+    }
+    for serial, events in examples.items():
+        got = events_from_bytes(bytes.fromhex(serial))
+        assert [e.hex() for e in got] == events, serial
+        assert bytes_from_events(got).hex() == serial
+    # Running status, and a real-time byte in a message: the event of that byte is first.
+    assert [e.hex() for e in events_from_bytes(bytes.fromhex("903c403e41"))] == ["09903c40", "09903e41"]
+    assert [e.hex() for e in events_from_bytes(bytes.fromhex("903cf840"))] == ["0ff80000", "09903c40"]
+    assert [e.hex() for e in events_from_bytes(bytes.fromhex("f001f8f7"))] == ["0ff80000", "07f001f7"]
+    # A different event at each position, also from the end of the table to its start.
+    assert all(a != b for a, b in zip(MESSAGE_EVENTS, MESSAGE_EVENTS[1:] + MESSAGE_EVENTS[:1]))
+    assert {e[0] for e in MESSAGE_EVENTS} == set(range(2, 16))
+    assert HEADER.read_text() == tables_header(), "Make the tables again: cd tests && python -m uac2.midi"
