@@ -1070,6 +1070,11 @@ before the first stream and stops after the last one:
   MIDI transactions are thus before, between and after the audio
   transactions.
 
+The tests from :need:`S_MIDI_OUT_FLOW` change this traffic with a MIDI plan
+(``shared/uac2/midi_link.h``). ``tests/uac2/midi.py`` has the conversion
+between serial MIDI and USB MIDI events of USB MIDI 1.0, table 4-1. The
+checks use this conversion, and it makes the tables of the host application.
+
 MIDI criteria, for each test in this section: the host board gets the bytes
 of each event that the host sent, one time and in sequence. The host gets
 one event for each message that the host board sent, one time and in
@@ -1148,6 +1153,82 @@ alternate DATA0 and DATA1 packets and no IN packet longer than 512 bytes.
    transfers at the same time.
 
    Pass criteria: those of :need:`S_VOLUME` and the MIDI criteria.
+
+.. test-spec:: MIDI OUT flow control
+   :id: S_MIDI_OUT_FLOW
+   :status: implemented
+   :tags: streaming, restart, midi
+   :specifies: R_MIDI, R_STREAM, R_RESTART
+   :rate: 48000, 192000
+
+   The host sends MIDI OUT packets of 128 events (512 bytes) or of 37 events
+   with no time between them. This is more than the serial output of the
+   device can take, and the device must answer NAK. There is one loopback
+   stream of 2 s for each size, and one session of seven streams of 1 s at
+   different sample rates with packets of 128 events. After the last stream
+   the host waits until the device has sent its bytes.
+
+   Pass criteria: the common criteria and the MIDI criteria. The host board
+   gets each byte of each event that the device accepted, one time and in
+   sequence.
+
+.. test-spec:: Each type of MIDI message
+   :id: S_MIDI_MESSAGES
+   :status: implemented
+   :tags: streaming, restart, midi
+   :specifies: R_MIDI, R_STREAM
+   :rate: 48000, 192000
+
+   The serial input of the device gets a table of 95 bytes again and again:
+   each channel message, running status, system common messages, real-time
+   bytes between and in other messages, and system exclusive messages of 2
+   to 8 bytes. The host sends the 46 USB MIDI events of this table to the
+   device, one or five in a packet, and in one session of seven streams 128
+   in a packet with no time between the packets.
+
+   Pass criteria: the common criteria. The host gets the 46 events of the
+   table in sequence for each table that the host board sent. The host
+   board gets the serial bytes of each event that the device accepted, in
+   sequence.
+
+.. test-spec:: One MIDI event for each serial byte
+   :id: S_MIDI_DENSE
+   :status: implemented
+   :tags: streaming, restart, timing, midi
+   :specifies: R_MIDI, R_STREAM, R_TIMING, R_RESTART
+   :rate: 48000, 192000
+
+   The serial input of the device gets the status byte of channel pressure
+   and then only data bytes, one each 330 µs. With running status each byte
+   is one event: 3030 events in each second. The host sends a MIDI IN token
+   each 3 microframes. There is one loopback stream of 2 s, one stream of
+   1 s with each of the schedules of :need:`S_EXTREME` and :need:`S_RANDOM`,
+   and one session with the streams of :need:`S_RESTART`.
+
+   Pass criteria: the common criteria and the MIDI criteria, with one event
+   for each data byte.
+
+.. test-spec:: No MIDI IN tokens for a time
+   :id: S_MIDI_IN_HOLD
+   :status: implemented
+   :tags: streaming, recovery, midi
+   :specifies: R_MIDI, R_STREAM
+   :rate: 48000, 192000
+
+   One loopback stream of 2 s. From 500 ms after the start of the MIDI
+   traffic the host sends no MIDI IN token for 20 ms, 100 ms or 1 s, while
+   the serial input of the device continues. In one more case the time is
+   300 ms and the host sends MIDI OUT packets of 128 events with no time
+   between them.
+
+   The device has no flow control on its serial input, so it cannot keep
+   all events of that time.
+
+   Pass criteria: the common criteria. Each event from the device is an
+   event of the sequence and is later in the sequence than the event before
+   it. Events are absent at one position at most, and not more of them than
+   the serial input had in the time without tokens. The host board gets each
+   byte of each event that the host sent.
 
 Optional random sessions
 ========================
@@ -1260,6 +1341,24 @@ They do not use hardware.
    packet that is not a whole number of events, an IN packet of more than
    512 bytes, nine events before the sequence, and a session with no event
    in one direction.
+
+   With a number of events that can be absent, the checker must accept that
+   number at one position. It must reject one more, a second position, and
+   an event that is earlier in the sequence. It must accept packets of
+   many events and the table of :need:`S_MIDI_MESSAGES`, and reject a
+   different event in the table.
+
+.. test-spec:: MIDI conversion of the test bench
+   :id: S_CHK_MIDI_TABLE
+   :status: implemented
+   :tags: test-bench, midi
+   :specifies: R_CHECKER
+
+   The conversion of ``tests/uac2/midi.py`` must give the events of USB MIDI
+   1.0 for examples of each code index number, and the same bytes again
+   from these events when the serial bytes have no running status and no
+   real-time byte in a message. ``shared/uac2/midi_tables.h`` must be the
+   file that the conversion makes.
 
 .. test-spec:: Report records each gap
    :id: S_CHK_DIAG

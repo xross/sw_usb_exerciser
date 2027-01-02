@@ -390,3 +390,65 @@ def test_midi_independent_interfaces(uac2_midi, rate, split):
 @spec("S_MIDI_VOLUME")
 def test_midi_volume_requests(uac2_midi, rate):
     uac2_midi([rate], seconds=2, order=FIXED, controls=CONTROLS["volume-and-mute"])
+
+
+# More MIDI OUT data than the serial output of the device can take: packets
+# of 128 events with no time between them. The device must answer NAK and
+# must send each byte.
+@pytest.mark.parametrize("events", [128, 37])
+@spec("S_MIDI_OUT_FLOW")
+def test_midi_out_flow_control(uac2_midi, rate, events):
+    uac2_midi([rate], midi=dict(out_events=events, out_period=1))
+
+
+@spec("S_MIDI_OUT_FLOW")
+def test_midi_out_flow_control_restart(uac2_midi):
+    uac2_midi([44100, 48000, 88200, 96000, 176400, 192000, 44100], seconds=1,
+              midi=dict(out_events=128, out_period=1))
+
+
+# Each type of MIDI message in the two directions.
+@pytest.mark.parametrize("events", [1, 5])
+@spec("S_MIDI_MESSAGES")
+def test_midi_messages(uac2_midi, rate, events):
+    uac2_midi([rate], midi=dict(pattern="messages", out_events=events))
+
+
+@spec("S_MIDI_MESSAGES")
+def test_midi_messages_flow_control_restart(uac2_midi):
+    uac2_midi([44100, 48000, 88200, 96000, 176400, 192000, 44100], seconds=1,
+              midi=dict(pattern="messages", out_events=128, out_period=1))
+
+
+# One event for each byte on the serial input of the device.
+@spec("S_MIDI_DENSE")
+def test_midi_dense_events(uac2_midi, rate):
+    uac2_midi([rate], midi=dict(pattern="dense", in_period=3))
+
+
+@pytest.mark.parametrize("profile, prime", [
+    pytest.param("extreme", 0, id="extreme"),
+    pytest.param("random", 80, id="random"),
+])
+@spec("S_MIDI_DENSE")
+def test_midi_dense_events_timing(uac2_midi, rate, profile, prime):
+    uac2_midi([rate], seconds=1, order=profile, prime=prime, midi=dict(pattern="dense", in_period=3))
+
+
+@spec("S_MIDI_DENSE")
+def test_midi_dense_events_restart(uac2_midi):
+    uac2_midi([44100, 44100, 48000, 48000, 88200, 96000, 176400, 192000, 44100], seconds=1,
+              midi=dict(pattern="dense", in_period=3))
+
+
+# The host sends no MIDI IN token for a time. The device cannot keep all
+# events, but the audio must not change and the events after must be correct.
+@pytest.mark.parametrize("hold", [(500, 20), (500, 100), (500, 1000)], ids=["20ms", "100ms", "1s"])
+@spec("S_MIDI_IN_HOLD")
+def test_midi_in_hold(uac2_midi, rate, hold):
+    uac2_midi([rate], seconds=2, midi=dict(hold=hold))
+
+
+@spec("S_MIDI_IN_HOLD")
+def test_midi_in_hold_with_out_flow_control(uac2_midi, rate):
+    uac2_midi([rate], seconds=2, midi=dict(hold=(500, 300), out_events=128, out_period=1))

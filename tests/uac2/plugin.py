@@ -122,7 +122,7 @@ def uac2_midi(tmp_path):
     connect the boards.
     """
     run = session(tmp_path, "loopback", "midi", "device build with MIDI")
-    return lambda rates, seconds=2, **schedule: run(rates, seconds, midi=True, **schedule)
+    return lambda rates, seconds=2, midi=True, **schedule: run(rates, seconds, midi=midi, **schedule)
 
 
 @pytest.fixture

@@ -20,7 +20,33 @@
  * rate or stops and starts a stream. It sends each OUT packet and each first
  * IN token at a position in the microframe that changes with each packet,
  * so that the MIDI transactions move in relation to the audio transactions.
+ *
+ * The last argument of the application can be midi=E:P:Q:H:L:W. It gives
+ * the values of MidiPlan. Without it, the plan is 1:9:11:0:0:0.
  */
+
+/* The pattern of the traffic.
+ *
+ *   PATTERN_NOTES: the messages of MIDI_BYTE() below in the two directions.
+ *   PATTERN_DENSE: to the device as PATTERN_NOTES. On the serial input of
+ *   the device, the status byte of channel pressure and then only data
+ *   bytes: the device must make one event from each byte.
+ *   PATTERN_MESSAGES: the tables of midi_tables.h, again and again. They
+ *   have each type of message in the two directions.
+ */
+enum { PATTERN_NOTES, PATTERN_DENSE, PATTERN_MESSAGES, PATTERNS };
+
+typedef struct
+{
+    unsigned out_events;    /* Events in each OUT packet: 1 to 128 */
+    unsigned out_period;    /* Microframes between two OUT packets. With 1, the
+                             * host sends more than the serial output of the
+                             * device can take, and the device answers NAK. */
+    unsigned in_period;     /* Microframes between two IN requests */
+    unsigned hold_at;       /* The host sends no IN token for hold_length ms, */
+    unsigned hold_length;   /* from hold_at ms after the start of the traffic */
+    unsigned pattern;
+} MidiPlan;
 
 /* Message k of a direction: a status byte with bits 14 to 17 of k as the
  * channel, then the two data bytes. Note on to the device, note off from
@@ -33,8 +59,8 @@
 /* Commands of midi_usb() to midi_wire(). Each has one word. */
 enum
 {
-    WIRE_START = 1, /* Start the messages and the check. No reply. */
-    WIRE_STOP,      /* Stop after the current message. Reply: messages sent. */
+    WIRE_START = 1, /* Start the bytes and the check. Bits 8 and up: the pattern. No reply. */
+    WIRE_STOP,      /* Stop after the current message, or at the end of the table. Reply: bytes sent. */
     WIRE_READ       /* Reply: WIRE_WORDS words. */
 };
 
@@ -50,6 +76,8 @@ enum { MIDI_BIT_TICKS = 3200, WIRE_BYTE_TICKS = 33000 };
 #ifndef __XC__
 #include "xuh_host.h"
 
+/* Read the midi= argument. Returns zero if it is not valid. */
+int midi_plan(const char *argument);
 /* Find and claim the two bulk endpoints of the MIDIStreaming interface and
  * start the traffic. */
 XUH_Status midi_start(XUH_Host *host, const XUH_Device *device);
